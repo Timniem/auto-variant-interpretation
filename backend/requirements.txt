@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+cyvcf2
+pandas
+numpy
+python-multipart
+aiohttp
+python-dotenv

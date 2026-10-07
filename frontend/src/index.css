@@ -1,0 +1,69 @@
+@import "@fontsource-variable/geist";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Light Theme: Blue + Cream */
+    --background: 45 50% 96%;            /* cream */
+    --foreground: 215 35% 18%;           /* dark blue-grey */
+    --card: 0 0% 100%;
+    --card-foreground: 215 35% 18%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 215 35% 18%;
+    --primary: 45 50% 98%;           
+    --primary-foreground: 0 0% 100%;
+    --secondary: 45 35% 90%;             /* light cream */
+    --secondary-foreground: 215 35% 18%;
+    --muted: 45 30% 92%;
+    --muted-foreground: 215 15% 40%;
+    --accent: 45 35% 90%;               /* soft blue accent */
+    --accent-foreground: 215 35% 18%;
+    --destructive: 0 75% 55%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 210 20% 85%;
+    --input: 210 20% 85%;
+    --ring: 215 85% 45%;
+    --radius: 0.5rem;
+  }
+
+  .dark {
+    /* Dark Theme: Dark Grey + Green */
+    --background: 220 10% 5%;           /* dark grey */
+    --foreground: 120 20% 92%;
+    --card: 210 10% 16%;
+    --card-foreground: 120 20% 92%;
+    --popover: 210 10% 16%;
+    --popover-foreground: 120 20% 92%;
+    --primary: 220 15% 17%;              /* green */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 210 8% 22%;
+    --secondary-foreground: 120 20% 92%;
+    --muted: 220 8% 8%;
+    --muted-foreground: 120 10% 70%;
+    --accent: 210 10% 20%;              /* dark green accent */
+    --accent-foreground: 120 20% 92%;
+    --destructive: 0 65% 45%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 210 8% 25%;
+    --input: 210 8% 25%;
+    --ring: 142 55% 45%;
+  }
+}
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply antialiased bg-background text-foreground;
+    font-family: 'Geist Variable', sans-serif;
+    margin: 0;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+}
+
