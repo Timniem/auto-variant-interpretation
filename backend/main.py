@@ -1,64 +1,61 @@
-from fastapi import FastAPI, UploadFile, File, WebSocket, WebSocketDisconnect
+"""Auto variant interpreter API.
+
+Run from backend/:  uvicorn main:app --reload --port 8000
+The Vite dev server proxies /api to this port.
+"""
+
+from typing import Any, Dict, List
+
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from typing import List, Generator
-import asyncio
-import json
-from services.vcf_processor import process_vcf
-from schemas import ProgressUpdate
+from pydantic import BaseModel
 
-app = FastAPI()
+import jobs
+import settings
+from agents.chain import list_chains
+from normalization.api import router as normalization_router
+from skills import registry
 
-# CORS
+app = FastAPI(title="Auto variant interpreter")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# WebSocket manager
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections: List[WebSocket] = []
+app.include_router(normalization_router)
+app.include_router(jobs.router)
 
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.append(websocket)
 
-    def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+@app.get("/health")
+def health() -> Dict[str, str]:
+    return {"status": "ok"}
 
-    async def send_progress(self, message: str):
-        for connection in self.active_connections:
-            await connection.send_text(message)
 
-manager = ConnectionManager()
+@app.get("/skills")
+def get_skills() -> List[Dict[str, Any]]:
+    return registry.describe()
 
-# Routes
-@app.post("/upload-vcf/")
-async def upload_vcf(file: UploadFile = File(...)):
-    vcf_path = f"../data/{file.filename}"
-    with open(vcf_path, "wb") as f:
-        f.write(await file.read())
-    asyncio.create_task(process_and_notify(vcf_path))
-    return {"status": "Processing started"}
 
-async def process_and_notify(vcf_path: str):
-    progress_updates = process_vcf(vcf_path)
-    for update in progress_updates:
-        await manager.send_progress(json.dumps(update.model_dump()))
+@app.get("/chains")
+def get_chains() -> List[Dict[str, str]]:
+    return list_chains()
 
-@app.websocket("/ws/progress/")
-async def websocket_progress(websocket: WebSocket):
-    await manager.connect(websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        manager.disconnect(websocket)
 
-@app.get("/variants/{variant_id}/literature")
-async def get_literature(variant_id: str):
-    from services.literature import search_literature
-    literature = await search_literature(variant_id)
-    return {"literature": literature}
+@app.get("/settings")
+def get_settings() -> Dict[str, Any]:
+    return settings.public_view()
+
+
+class SettingsUpdate(BaseModel):
+    llm_profiles: Dict[str, Dict[str, Any]] = {}
+    secrets: Dict[str, str] = {}
+    max_vcf_variants_for_agents: int | None = None
+
+
+@app.put("/settings")
+def put_settings(update: SettingsUpdate) -> Dict[str, Any]:
+    settings.save(update.model_dump(exclude_none=True))
+    return settings.public_view()

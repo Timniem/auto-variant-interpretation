@@ -1,8 +1,17 @@
 fastapi
 uvicorn
-cyvcf2
-pandas
-numpy
 python-multipart
-aiohttp
 python-dotenv
+httpx
+pyyaml
+anthropic
+openai
+# Optional: AlphaGenome AVI skill (needs ALPHAGENOME_API_KEY)
+alphagenome>=0.9.0
+# Toolbox: protein change analysis, structure superposition and 3D views
+biopython>=1.80
+numpy
+py3Dmol
+# Optional, for the ESM tools on the Biohub Platform (needs BIOHUB_API_KEY; models run remotely,
+# but the SDK installs PyTorch):
+# esm>=3.4

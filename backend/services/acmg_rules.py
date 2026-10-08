@@ -1,0 +1,306 @@
+"""Apply ACMG/AMP criteria by fixed rules from the prefetched tool results and
+the facts extracted from the literature.
+
+No model decides anything here. The model only reads the papers and reports,
+per paper, what it found (functional effect, affected carriers, de novo,
+segregation); these rules turn the counts into criteria. Each criterion is met
+when the evidence passes a threshold in RULES below, carries the guideline it
+comes from (`ref`), and says so when it departs from that guideline
+(`departure`). Every line of evidence counts once: all predictors together give
+one PP3 or BP4, MaveDB and the papers together one PS3 or BS3.
+
+References:
+  ACMG 2015   Richards et al., Genet Med 17:405 (criteria, strengths, Table 5 combining rules)
+  SVI PM2     ClinGen SVI recommendation for PM2, v1.0 (2020): PM2 at supporting
+  SVI de novo ClinGen SVI recommendation for de novo (PS2/PM6), v1.1: points per proband
+  Tavtigian   Tavtigian et al. 2018 Genet Med 20:1054; 2020 Hum Mutat 41:1734 (Bayesian points)
+  Pejaver     Pejaver et al. 2022, AJHG 109:2163 (REVEL/CADD PP3/BP4 strength levels)
+  Walker      Walker et al. 2023, AJHG 110:1046 (SpliceAI thresholds, PVS1 and PP3 together)
+  Abou Tayoun Abou Tayoun et al. 2018, Hum Mutat 39:1517 (PVS1 decision tree)
+  Brnich      Brnich et al. 2019, Genome Med 12:3 (PS3/BS3 strength from assay validation)
+  Jarvik      Jarvik & Browning 2016, AJHG 98:1077 (PP1 strength from informative meioses)
+"""
+
+from typing import Any, Dict, Iterable, List, Optional
+
+from skills import CaseContext, SkillResult
+
+from .acmg_scorer import classify, classify_points, points
+
+RULES: Dict[str, Any] = {
+    # "clingen": ClinGen SVI refinements and the Bayesian points scale (as GeneBe and most labs now use);
+    # "acmg2015": the original Richards 2015 strengths and Table 5 combining rules.
+    "framework": "clingen",
+    # Population (gnomAD v4; the grpmax filtering allele frequency, FAF95, when there is one)
+    "BA1_af": 0.05,
+    "BS1_af_dominant": 0.001,  # generic cut-offs; a disease-specific maximum is better
+    "BS1_af_recessive": 0.005,
+    "PM2_af_dominant": 0.00001,  # absent or below this (dominant, X-linked or unknown inheritance)
+    "PM2_af_recessive": 0.0001,
+    # Missense predictors, REVEL then CADD (Pejaver 2022): (threshold, strength), strongest first
+    "REVEL_PP3": [(0.932, "strong"), (0.773, "moderate"), (0.644, "supporting")],
+    "REVEL_BP4": [(0.003, "very_strong"), (0.052, "strong"), (0.183, "moderate"), (0.290, "supporting")],
+    "CADD_PP3": [(28.1, "moderate"), (25.3, "supporting")],
+    "CADD_BP4": [(17.3, "moderate"), (22.7, "supporting")],
+    # SpliceAI max delta (Walker 2023)
+    "SpliceAI_PP3": 0.2,
+    "SpliceAI_BP4": 0.1,
+    # Gene constraint for PP2
+    "PP2_missense_z": 3.09,
+    # Walker 2023: PP3 is not added to PVS1 (at any strength) for the same predicted splice effect.
+    "PP3_with_reduced_PVS1": False,
+    # Literature (counts summed over the papers the model read; the same patient may be in two papers)
+    # Functional studies in papers: Brnich 2019 sets the strength from the assay's validation, not the
+    # number of papers. That cannot be checked from an abstract, so papers give supporting at most.
+    "PS3_papers_strength": "supporting",
+    # Unrelated affected carriers (needs PM2 met): ACMG 2015 PS4 note 2 gives moderate for
+    # "multiple unrelated patients"; strong needs a case-control study, which the papers do not give.
+    "PS4_probands": [(2, "moderate")],
+    # Informative meioses for PP1 (Jarvik 2016, dominant: 3 supporting, 5 moderate, 7 strong)
+    "PP1_meioses": [(7, "strong"), (5, "moderate"), (3, "supporting")],
+}
+
+STRENGTH_ORDER = ["supporting", "moderate", "strong", "very_strong"]
+NOT_EVALUATED = ("PS1/PM5 (same or other change at this residue), PM3/BP2 (in trans / in cis), BS4 (non-segregation), "
+                 "PP4 (phenotype), BS2 (healthy carriers), PM1 (hot spot), BP3 (repeat), BP5, BP7")
+
+MISSENSE = {"missense_variant"}
+INFRAME = {"inframe_insertion", "inframe_deletion", "stop_lost"}
+SILENT = {"synonymous_variant", "intron_variant"}
+SPLICE_CANONICAL = {"splice_donor_variant", "splice_acceptor_variant"}
+PREDICTORS = ["REVEL", "CADD", "AlphaMissense", "SpliceAI", "SIFT", "PolyPhen-2", "AlphaGenome AVI"]
+
+# The evidence categories shown in the UI, each with the tools that feed it and the criteria it can give.
+CATEGORIES = [
+    ("Population", ["gnomAD v4"], ["BA1", "BS1", "PM2"]),
+    ("Null variant", ["PVS1 helper"], ["PVS1"]),
+    ("Computational (counted once)", PREDICTORS, ["PP3", "BP4"]),
+    ("Functional", ["MaveDB", "PubMed"], ["PS3", "BS3"]),
+    ("Patients and families", ["PubMed"], ["PS4", "PS2", "PM6", "PP1"]),
+    ("Protein and gene", ["Ensembl VEP", "gnomAD constraint", "ClinGen dosage"], ["PM4", "PP2"]),
+]
+
+
+def _weaker(strength: str) -> Optional[str]:
+    i = STRENGTH_ORDER.index(strength) if strength in STRENGTH_ORDER else 0
+    return STRENGTH_ORDER[i - 1] if i > 0 else None
+
+
+def _data(results: Iterable[SkillResult], skill: str) -> Dict[str, Any]:
+    for r in results:
+        if r.skill == skill and r.ok and r.evidence:
+            return r.evidence[0].data or {}
+    return {}
+
+
+def _score(results: Iterable[SkillResult], tool: str) -> Optional[float]:
+    for r in results:
+        for e in r.evidence:
+            for s in e.scores:
+                if s.tool == tool and isinstance(s.value, (int, float)):
+                    return float(s.value)
+    return None
+
+
+def _band(value: float, bands: List, above: bool) -> Optional[str]:
+    for threshold, strength in bands:
+        if (value >= threshold) if above else (value <= threshold):
+            return strength
+    return None
+
+
+def _pmids(papers: List[Dict[str, Any]]) -> str:
+    return ", ".join(f"PMID {p['pmid']}" for p in papers)
+
+
+def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """`literature`: the model's per-paper facts (see agents/outputs.py LiteratureOpinion), about this variant only."""
+    ann = ctx.annotations
+    consequence = set(ann.get("consequence") or [])
+    gene = ann.get("gene_context") or {}
+    moi = set(gene.get("moi") or [])
+    recessive_only = bool(moi) and moi <= {"AR"}
+    met: List[Dict[str, Any]] = []
+    notes: List[str] = []
+
+    def add(code: str, strength: str, rationale: str, source: str, ref: str, departure: Optional[str] = None) -> None:
+        met.append({"code": code, "strength": strength, "rationale": rationale, "source": source, "ref": ref,
+                    "departure": departure})
+
+    # Population
+    pop = _data(results, "gnomad")
+    clingen = RULES["framework"] == "clingen"
+    pm2_strength, pm2_ref = ("supporting", "ACMG 2015 PM2; SVI PM2 2020") if clingen else ("moderate", "ACMG 2015 PM2")
+    x_linked = "XL" in moi
+    if pop:
+        af = pop.get("faf95") if pop.get("faf95") is not None else pop.get("af")
+        label = "grpmax FAF95" if pop.get("faf95") is not None else "allele frequency"
+        if not pop.get("found") or not pop.get("ac"):
+            add("PM2", pm2_strength, "Absent from gnomAD v4 (coverage at the site not checked).", "gnomAD v4", pm2_ref)
+        elif af is not None:
+            bs1 = RULES["BS1_af_recessive"] if recessive_only or not moi else RULES["BS1_af_dominant"]
+            if af >= RULES["BA1_af"]:
+                add("BA1", "stand_alone", f"gnomAD {label} {af:.2%} is at least {RULES['BA1_af']:.0%}.", "gnomAD v4", "ACMG 2015 BA1")
+            elif af >= bs1:
+                add("BS1", "strong", f"gnomAD {label} {af:.2e} is above {bs1} (generic cut-off for "
+                                     f"{'recessive' if recessive_only or not moi else 'dominant or X-linked'} disease).",
+                    "gnomAD v4", "ACMG 2015 BS1", "Generic frequency cut-off; ACMG 2015 asks for a disease-specific maximum.")
+            elif x_linked and pop.get("hemizygotes"):
+                notes.append(f"PM2 not applied: {pop['hemizygotes']} hemizygous carrier(s) in gnomAD for an X-linked gene.")
+            elif af <= (pm2 := RULES["PM2_af_recessive"] if recessive_only else RULES["PM2_af_dominant"]):
+                add("PM2", pm2_strength, f"gnomAD {label} {af:.2e} is at most {pm2} (very rare).", "gnomAD v4", pm2_ref,
+                    None if recessive_only else "ACMG 2015 asks for absence in dominant disease; a very low "
+                                                "frequency is allowed here, as many ClinGen expert panels do.")
+    else:
+        notes.append("No gnomAD result, so PM2, BS1 and BA1 were not evaluated.")
+    pm2_met = any(c["code"] == "PM2" for c in met)
+
+    # Null variant
+    null = _data(results, "pvs1_helper")
+    if null.get("applies") and null.get("strength"):
+        strength, mechanism = null["strength"], null.get("lof_mechanism")
+        term = str(null.get("consequence", "")).replace("_", " ")
+        if mechanism is True:
+            from_constraint = str(gene.get("lof_why") or "").startswith("gnomAD constraint")
+            add("PVS1", strength, f"{term.capitalize()}; PVS1 decision tree gives {strength.replace('_', ' ')}.",
+                "PVS1 helper", "ACMG 2015 PVS1; Abou Tayoun 2018",
+                "Loss of function as the disease mechanism is inferred from gnomAD constraint only (no ClinGen "
+                "haploinsufficiency curation); Abou Tayoun 2018 asks for an established mechanism." if from_constraint else None)
+        elif mechanism is None and _weaker(strength):
+            add("PVS1", _weaker(strength), f"{term.capitalize()}; PVS1 tree gives {strength.replace('_', ' ')}, one step "
+                                           "lower because loss of function is not established for this gene.",
+                "PVS1 helper", "ACMG 2015 PVS1; Abou Tayoun 2018",
+                "Abou Tayoun 2018 does not apply PVS1 until loss of function is an established mechanism.")
+        else:
+            notes.append("PVS1 not applied: loss of function is not a disease mechanism for this gene.")
+    pvs1 = next((c for c in met if c["code"] == "PVS1"), None)
+    pp3_blocked = bool(pvs1) and (pvs1["strength"] == "very_strong" or not RULES["PP3_with_reduced_PVS1"])
+
+    # Computational: one PP3 or BP4 for all predictors together (ACMG 2015: "can be used only once")
+    revel, cadd, splice = _score(results, "REVEL"), _score(results, "CADD"), _score(results, "SpliceAI")
+    pp3: List[tuple] = []
+    bp4: List[tuple] = []
+    is_missense = bool(consequence & MISSENSE)
+    if is_missense:
+        if revel is not None:
+            s = _band(revel, RULES["REVEL_PP3"], True)
+            if s:
+                pp3.append((s, f"REVEL {revel:.3f}"))
+            s = _band(revel, RULES["REVEL_BP4"], False)
+            if s:
+                bp4.append((s, f"REVEL {revel:.3f}"))
+        elif cadd is not None:
+            s = _band(cadd, RULES["CADD_PP3"], True)
+            if s:
+                pp3.append((s, f"CADD {cadd:.1f}"))
+            s = _band(cadd, RULES["CADD_BP4"], False)
+            if s:
+                bp4.append((s, f"CADD {cadd:.1f}"))
+    if splice is not None and splice >= RULES["SpliceAI_PP3"]:
+        pp3.append(("supporting", f"SpliceAI {splice:.2f} predicts a splicing effect"))
+    once = " Counted once for all predictors."
+    if pp3 and pp3_blocked:
+        notes.append("PP3 not added on top of PVS1 (same predicted effect; Walker 2023).")
+    elif pp3:
+        best = max(pp3, key=lambda x: STRENGTH_ORDER.index(x[0]))
+        add("PP3", best[0], "; ".join(why for _, why in pp3) + "." + once,
+            ", ".join(why.split(" ")[0] for _, why in pp3), "ACMG 2015 PP3; Pejaver 2022; Walker 2023",
+            "Walker 2023 does not combine PP3 with PVS1 for the same splice effect; added because "
+            "PP3_with_reduced_PVS1 is on." if pvs1 else None)
+    elif is_missense and bp4 and (splice is None or splice <= RULES["SpliceAI_BP4"]):
+        best = max(bp4, key=lambda x: STRENGTH_ORDER.index(x[0]))
+        add("BP4", best[0], best[1] + (f" and SpliceAI {splice:.2f}" if splice is not None else "") + " predict no impact." + once,
+            best[1].split(" ")[0] + (", SpliceAI" if splice is not None else ""), "ACMG 2015 BP4; Pejaver 2022; Walker 2023")
+    elif consequence & SILENT and not consequence & SPLICE_CANONICAL and splice is not None and splice <= RULES["SpliceAI_BP4"]:
+        add("BP4", "supporting", f"SpliceAI {splice:.2f} predicts no splicing effect." + once, "SpliceAI",
+            "ACMG 2015 BP4; Walker 2023")
+
+    # Protein length change
+    if consequence & INFRAME and not pvs1:
+        add("PM4", "moderate", f"{', '.join(sorted(consequence & INFRAME)).replace('_', ' ')} changes the protein length "
+                               "(not checked: repeat region, which would make it BP3).", "Ensembl VEP", "ACMG 2015 PM4")
+
+    # Gene missense constraint
+    mis_z = (gene.get("constraint") or {}).get("mis_z")
+    if is_missense and mis_z is not None and mis_z >= RULES["PP2_missense_z"]:
+        add("PP2", "supporting", f"Missense in a missense-constrained gene (gnomAD missense Z {mis_z:.2f}).",
+            "gnomAD constraint", "ACMG 2015 PP2",
+            "ACMG 2015 also asks that missense variants are a common disease mechanism in this gene; not checked.")
+
+    # Functional: one PS3 or BS3, the strongest of MaveDB (calibrated) and the papers
+    functional: List[tuple] = []  # (code, strength, rationale, source, ref, departure)
+    for s in _data(results, "mavedb_functional").get("score_sets") or []:
+        fc = s.get("classification") or {}
+        if s.get("match") == "this variant" and fc.get("criterion") in ("PS3", "BS3") and fc.get("strength"):
+            strength = {"very strong": "very_strong"}.get(fc["strength"], fc["strength"])
+            if strength in STRENGTH_ORDER:
+                functional.append((fc["criterion"], strength, f"{s.get('title')}: score {s.get('score'):.3g}, {fc.get('label')} "
+                                   "(calibrated assay).", "MaveDB", "ACMG 2015 PS3/BS3; Brnich 2019", None))
+    papers = [p for p in (literature or []) if p.get("stance") != "not_about_variant" and p.get("retrieved", True)]
+    for code, effect in (("PS3", "damaging"), ("BS3", "normal")):
+        found = [p for p in papers if p.get("functional") == effect]
+        if found:
+            functional.append((code, RULES["PS3_papers_strength"],
+                               f"{len(found)} paper(s) report a {effect} effect in a functional study ({_pmids(found)}). "
+                               "Supporting until the assay's validation is checked; a well-validated assay can raise it "
+                               "to moderate or strong.", "PubMed", "ACMG 2015 PS3/BS3; Brnich 2019", None))
+    if functional:
+        if {f[0] for f in functional} == {"PS3", "BS3"}:
+            notes.append("Functional evidence conflicts (PS3 and BS3 sources); the stronger one is used. Review it.")
+        code, strength, rationale, source, ref, departure = max(functional, key=lambda f: STRENGTH_ORDER.index(f[1]))
+        add(code, strength, rationale + (" Counted once for all functional evidence." if len(functional) > 1 else ""),
+            source, ref, departure)
+
+    # Patients and families from the papers
+    confirmed = [p for p in papers if p.get("de_novo") == "confirmed"]
+    assumed = [p for p in papers if p.get("de_novo") == "assumed"]
+    # A de novo proband counts for PS2/PM6, not again for PS4 (one per paper reporting a de novo).
+    probands = [p for p in papers if (p.get("probands") or 0) > 0 and p.get("stance") == "pathogenic"]
+    n = max(0, sum(p["probands"] for p in probands) - len(confirmed) - len(assumed))
+    strength = _band(n, RULES["PS4_probands"], True) if n else None
+    if n and pm2_met and not strength:
+        notes.append(f"{n} affected carrier reported; PS4 needs multiple unrelated patients (ACMG 2015 note 2).")
+    elif n and pm2_met:
+        add("PS4", strength, f"{n} unrelated affected carrier(s) reported ({_pmids(probands)}), and rare in gnomAD.",
+            "PubMed", "ACMG 2015 PS4 note 2")
+    elif n:
+        notes.append(f"{n} affected carrier(s) reported, but PS4 needs the variant to be rare in gnomAD (PM2).")
+    if clingen and (confirmed or assumed):
+        # SVI de novo: 1 point per confirmed and 0.5 per assumed de novo proband (phenotype consistent with
+        # the gene; a highly specific phenotype doubles it, not assessed here). 0.5 supporting, 1 moderate,
+        # 2 strong, 4 very strong.
+        score = len(confirmed) + 0.5 * len(assumed)
+        strength = _band(score, [(4, "very_strong"), (2, "strong"), (1, "moderate"), (0.5, "supporting")], True)
+        add("PS2" if confirmed else "PM6", strength,
+            f"De novo: {len(confirmed)} confirmed, {len(assumed)} assumed ({_pmids(confirmed + assumed)}); "
+            f"{score:g} point(s).", "PubMed", "ACMG 2015 PS2/PM6; SVI de novo")
+    elif confirmed:
+        add("PS2", "strong", f"De novo with confirmed parentage ({_pmids(confirmed)}).", "PubMed", "ACMG 2015 PS2")
+    elif assumed:
+        add("PM6", "moderate", f"De novo, parentage not confirmed ({_pmids(assumed)}).", "PubMed", "ACMG 2015 PM6")
+    seg = [p for p in papers if (p.get("meioses") or 0) > 0]
+    meioses = sum(p["meioses"] for p in seg)
+    strength = _band(meioses, RULES["PP1_meioses"], True) if meioses else None
+    if strength:
+        add("PP1", strength, f"Segregates with disease over {meioses} informative meioses ({_pmids(seg)}).", "PubMed",
+            "ACMG 2015 PP1; Jarvik 2016")
+    if papers:
+        notes.append("Literature counts come from the model reading the abstracts; check the papers before relying on them.")
+
+    pairs = [(c["code"], c["strength"]) for c in met]
+    classification = classify_points(pairs) if clingen else classify(pairs)
+    categories = []
+    for name, sources, codes in CATEGORIES:
+        categories.append({"name": name, "sources": sources, "codes": codes,
+                           "criteria": [c["code"] for c in met if c["code"] in codes]})
+    return {
+        "criteria": met,
+        "classification": classification,
+        "framework": RULES["framework"],
+        "points": points(pairs),
+        "table5": classify(pairs),
+        "categories": categories,
+        "rationale": "Not evaluated (need case data or manual curation): " + NOT_EVALUATED + ".",
+        "notes": notes,
+        "source": "rules",
+    }

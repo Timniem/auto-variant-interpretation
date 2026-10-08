@@ -1,0 +1,36 @@
+# The default interpretation chain. Copy this file to make another chain;
+# it then shows up in GET /chains and can be picked per job.
+#
+#   prefetch: skills run before any model is called. Their results decide the
+#             ACMG/AMP criteria by fixed rules (services/acmg_rules.py); no model
+#             classifies anything.
+#   agents:   run in order, after the prefetch. Here only one: a short summary of
+#             the PubMed papers found, keeping the PMIDs.
+#     llm:     an LLM profile from Settings ("default", "local", ...)
+#     skills:  tools the agent may call (none here: the papers are prefetched)
+#     context: skills whose results go in the agent's prompt (empty = all)
+#     output:  a structured output name from agents/outputs.py, or omit for text.
+name: default
+description: Gather evidence, apply ACMG/AMP criteria by rules, summarise the literature.
+prefetch: [ensembl_vep, gnomad, clinvar, alphagenome_avi, gene_context, pvs1_helper, mavedb_functional, pubmed_literature]
+agents:
+  - name: literature
+    title: Literature summary
+    llm: default
+    output: literature
+    context: [ensembl_vep, pubmed_literature]
+    only_with_papers: true
+    max_steps: 1
+    system: |
+      You summarise published literature on one germline variant for a clinical geneticist.
+      The PubMed search results are in the prompt. Use only those papers.
+      summary: at most two short sentences on what the papers report about this variant
+      (or its gene, if none discusses the variant), citing each paper as (PMID 12345).
+      For every paper, give its stance on this variant: pathogenic, benign, uncertain, or
+      not_about_variant when it does not discuss this variant, and one sentence on what it found.
+      Also record, per paper and only for this exact variant, the facts the ACMG rules count:
+      functional (a lab study showing a damaging effect, normal function, or none), probands
+      (unrelated affected patients carrying it), de_novo (confirmed with both parents tested,
+      assumed, or none) and meioses (informative meioses in which it segregates with disease).
+      Use 0 or none when the paper does not say. Do not guess numbers.
+      Do not classify the variant and do not add anything that is not in the papers.

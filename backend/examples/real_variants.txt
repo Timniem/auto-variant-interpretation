@@ -1,0 +1,12 @@
+# Real examples, output on GRCh38 (the NC_000011.9 line is GRCh37 and gets lifted over). Needs internet (Ensembl and VariantValidator).
+# Lines in the same group describe the same change and should collapse to one key.
+# group	input
+BRCA1_c.68_69del	NM_007294.4:c.68_69del
+BRCA1_c.68_69del	rs80357914
+CFTR_F508del	NM_000492.4:c.1521_1523del
+CFTR_F508del	rs113993960
+HBB_sickle	rs334
+HBB_sickle	NM_000518.5:c.20A>T
+HBB_sickle	NC_000011.9:g.5248232T>A
+APOE_e4	rs429358
+APOE_e4	NM_000041.4:c.388T>C

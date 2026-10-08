@@ -1,0 +1,631 @@
+"""Offline tests for skills, the agent runner, the chain and the jobs API.
+HTTP and the LLM are faked. Run from backend/: python -m unittest -v"""
+
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import httpx
+from typing import Any
+
+os.environ["AVI_SETTINGS_PATH"] = os.path.join(tempfile.mkdtemp(), "settings.json")
+
+from agents import chain as chain_mod  # noqa: E402
+from agents import runner as runner_mod  # noqa: E402
+from agents.llm import AnthropicClient, LLMReply, OpenAIClient, ToolCall, text_tool_calls  # noqa: E402
+from normalization import NormalizedVariant  # noqa: E402
+from services.acmg_scorer import classify, classify_points  # noqa: E402
+from skills import CaseContext, registry  # noqa: E402
+from skills.pubmed_literature import default_query  # noqa: E402
+
+BRCA1 = NormalizedVariant(chrom="17", pos=43045712, ref="G", alt="A", build="GRCh38",
+                          input="17-43045712-G-A", input_format="vcf", left_aligned=True)
+
+VEP_JSON = [{
+    "most_severe_consequence": "missense_variant",
+    "colocated_variants": [{"id": "rs80357000"}, {"id": "COSV1"}],
+    "transcript_consequences": [
+        {"gene_symbol": "NBR2", "transcript_id": "ENST1", "consequence_terms": ["intron_variant"], "biotype": "lncRNA"},
+        {"gene_symbol": "BRCA1", "transcript_id": "ENST00000357654", "mane_select": "NM_007294.4", "impact": "MODERATE",
+         "gene_id": "ENSG00000012048", "hgvsc": "ENST00000357654.9:c.5000C>T", "hgvsp": "ENSP00000350283.3:p.Thr1667Ile",
+         "consequence_terms": ["missense_variant"], "sift_prediction": "deleterious", "polyphen_prediction": "probably_damaging",
+         "sift_score": 0.01, "polyphen_score": 0.99, "revel": 0.81, "cadd_phred": 28.4,
+         "alphamissense": {"am_pathogenicity": 0.95, "am_class": "likely_pathogenic"},
+         "spliceai": {"DS_AG": 0.0, "DS_AL": 0.01, "DS_DG": 0.03, "DS_DL": 0.0},
+         "protein_id": "ENSP00000350283", "protein_start": 1667, "amino_acids": "T/I", "swissprot": ["P38398.264"],
+         "hgnc_id": "HGNC:1100", "strand": -1, "exon": "16/23", "cds_start": 5000, "cds_end": 5000, "protein_end": 1667},
+    ],
+}]
+
+GNOMAD_FOUND = {"data": {"variant": {"variant_id": "17-43045712-G-A",
+                                     "exome": {"ac": 2, "an": 1_000_000, "homozygote_count": 0},
+                                     "genome": {"ac": 0, "an": 150_000, "homozygote_count": 0}}}}
+GNOMAD_MISSING = {"data": {"variant": None}, "errors": [{"message": "Variant not found"}]}
+
+CLINVAR_SEARCH = {"esearchresult": {"idlist": ["55555", "66666"]}}
+CLINVAR_SUMMARY = {"result": {
+    "uids": ["55555", "66666"],
+    "55555": {"accession": "VCV000055555", "title": "NM_007294.4(BRCA1):c.5000C>T (p.Thr1667Ile)",
+              "germline_classification": {"description": "Pathogenic", "review_status": "criteria provided, multiple submitters",
+                                          "trait_set": [{"trait_name": "Hereditary breast ovarian cancer syndrome"}]},
+              "variation_set": [{"canonical_spdi": "NC_000017.11:43045711:G:A"}]},
+    "66666": {"accession": "VCV000066666", "title": "NM_007294.4(BRCA1):c.5000C>G",
+              "germline_classification": {"description": "Uncertain significance"},
+              "variation_set": [{"canonical_spdi": "NC_000017.11:43045711:G:C"}]},
+}}
+
+PUBMED_SEARCH = {"esearchresult": {"idlist": ["111"], "count": "1"}}
+PUBMED_XML = """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>111</PMID><Article>
+<Journal><ISOAbbreviation>Hum Mutat</ISOAbbreviation><JournalIssue><PubDate><Year>2020</Year></PubDate></JournalIssue></Journal>
+<ArticleTitle>Functional analysis of BRCA1 p.Thr1667Ile</ArticleTitle>
+<Abstract><AbstractText>The variant abolished <i>homologous</i> recombination.</AbstractText></Abstract>
+</Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+
+# A made-up BRCA1-length protein with Thr at 1667, and CA-only PDBs of it.
+PROTEIN_SEQ = ("MAEKLSTRDGVPIFQNHYWC" * 94)[:1666] + "T" + ("MAEKLSTRDGVPIFQNHYWC" * 10)[:196]
+THREE_LETTER = dict(zip("ACDEFGHIKLMNPQRSTVWY", "ALA CYS ASP GLU PHE GLY HIS ILE LYS LEU MET ASN PRO GLN ARG SER THR VAL TRP TYR".split()))
+
+
+def fake_pdb(seq: str, plddt: Any = 85.0, rotate: bool = False, bump_at: int = 0) -> str:
+    """Backbone (N, CA, C, O) of helix rods folded back and forth; optionally rotated and shifted, with one residue moved."""
+    import math as m
+
+    lines, serial = [], 0
+    for i, aa in enumerate(seq):
+        s, j = divmod(i, 40)
+        x, y = 10 * (s % 7) + 2.3 * m.cos(i * 1.745), 10 * (s // 7) + 2.3 * m.sin(i * 1.745)
+        z = 1.5 * (j if s % 2 == 0 else 39 - j)
+        if i + 1 == bump_at:
+            x += 2.0
+        b = plddt(i) if callable(plddt) else plddt
+        for name, (dx, dy, dz) in (("N", (-0.8, 0.6, -0.9)), ("CA", (0, 0, 0)), ("C", (0.9, 0.5, 0.8)), ("O", (1.0, 1.7, 1.0))):
+            ax, ay, az = x + dx, y + dy, z + dz
+            if rotate:
+                ax, ay, az = ax * m.cos(0.5) - ay * m.sin(0.5) + 7, ax * m.sin(0.5) + ay * m.cos(0.5) - 3, az + 5
+            serial += 1
+            lines.append(f"ATOM  {serial:5d}  {name:<3} {THREE_LETTER[aa]} A{i + 1:4d}    {ax:8.3f}{ay:8.3f}{az:8.3f}"
+                         f"  1.00{b:6.2f}           {name[0]}")
+    return "\n".join(lines + ["END"])
+
+
+def _feature(kind, start, end, description="", **extra):
+    return {"type": kind, "location": {"start": {"value": start}, "end": {"value": end}}, "description": description, **extra}
+
+
+UNIPROT_ENTRY = {
+    "primaryAccession": "P38398",
+    "proteinDescription": {"recommendedName": {"fullName": {"value": "Breast cancer type 1 susceptibility protein"}}},
+    "sequence": {"value": PROTEIN_SEQ, "length": len(PROTEIN_SEQ)},
+    "features": [
+        _feature("Chain", 1, 1863, "Breast cancer type 1 susceptibility protein"),
+        _feature("Zinc finger", 24, 65, "RING-type"),
+        _feature("Region", 1300, 1400, "Disordered"),
+        _feature("Domain", 1642, 1736, "BRCT 1"),
+        _feature("Domain", 1756, 1855, "BRCT 2"),
+        _feature("Site", 1662, 1662, "Interaction with phosphopeptides"),
+        _feature("Modified residue", 1671, 1671, "Phosphoserine"),
+        _feature("Disulfide bond", 1660, 1700),
+        _feature("Natural variant", 1667, 1667, "in BROVCA1; uncertain significance",
+                 alternativeSequence={"originalSequence": "T", "alternativeSequences": ["I"]},
+                 featureCrossReferences=[{"database": "dbSNP", "id": "rs80357000"}]),
+        _feature("Mutagenesis", 1700, 1700, "Loss of phosphopeptide binding.",
+                 alternativeSequence={"originalSequence": "K", "alternativeSequences": ["M"]}),
+        _feature("Helix", 1650, 1660),
+    ],
+}
+
+
+ENSEMBL_OVERLAP = [
+    {"feature_type": "transcript", "id": "ENST00000357654", "external_name": "BRCA1-203", "strand": -1, "is_canonical": 1,
+     "biotype": "protein_coding", "start": 43044295, "end": 43125364},
+    {"feature_type": "transcript", "id": "ENST00000999999", "external_name": "BRCA1-299", "strand": -1, "biotype": "retained_intron",
+     "start": 43040000, "end": 43050000},
+    {"feature_type": "exon", "Parent": "ENST00000357654", "start": 43045678, "end": 43045802},
+    {"feature_type": "exon", "Parent": "ENST00000357654", "start": 43044295, "end": 43045089},
+    {"feature_type": "cds", "Parent": "ENST00000357654", "start": 43045678, "end": 43045802},
+    {"feature_type": "exon", "Parent": "ENST00000999999", "start": 43040000, "end": 43050000},
+]
+
+
+def _cv(uid, title, classification, status="criteria provided, multiple submitters, no conflicts"):
+    return {"accession": f"VCV{uid}", "title": title, "genes": [{"symbol": "BRCA1"}],
+            "germline_classification": {"description": classification, "review_status": status}}
+
+
+CLINVAR_MISSENSE_SEARCH = {"esearchresult": {"idlist": ["1", "2", "3", "4", "5", "6", "7"]}}
+CLINVAR_MISSENSE_SUMMARY = {"result": {"uids": ["1", "2", "3", "4", "5", "6", "7"],
+    "1": _cv(1, "NM_007294.4(BRCA1):c.5000C>T (p.Thr1667Ile)", "Pathogenic"),
+    "2": _cv(2, "NM_007294.4(BRCA1):c.4999A>C (p.Thr1667Pro)", "Likely pathogenic", "criteria provided, single submitter"),
+    "3": _cv(3, "NM_007294.4(BRCA1):c.4987A>G (p.Met1663Val)", "Pathogenic"),
+    "4": _cv(4, "NM_007294.4(BRCA1):c.5011G>A (p.Ala1671Thr)", "Benign"),
+    "5": _cv(5, "NM_007294.4(BRCA1):c.100A>G (p.Thr34Ala)", "Uncertain significance"),
+    "6": _cv(6, "NM_007294.4(BRCA1):c.5003A>G (p.Lys1668Arg)", "Conflicting classifications of pathogenicity"),
+    "7": {**_cv(7, "NM_000059.4(BRCA2):c.1A>G (p.Met1Val)", "Pathogenic"), "genes": [{"symbol": "BRCA2"}]},
+}}
+GNOMAD_GENE = {"data": {"gene": {"canonical_transcript_id": "ENST00000357654", "variants": [
+    {"variant_id": "17-43045700-C-T", "consequence": "missense_variant", "hgvsp": "p.Ala1671Val", "transcript_id": "ENST00000357654",
+     "exome": {"ac": 300, "an": 1_000_000}, "genome": {"ac": 0, "an": 150_000}},
+    {"variant_id": "17-43045712-G-A", "consequence": "missense_variant", "hgvsp": "p.Thr1667Ile", "transcript_id": "ENST00000357654",
+     "exome": {"ac": 2, "an": 1_000_000}, "genome": None},
+    {"variant_id": "17-43100000-A-G", "consequence": "missense_variant", "hgvsp": "p.Ser500Gly", "transcript_id": "ENST00000357654",
+     "exome": {"ac": 0, "an": 1_000_000}, "genome": {"ac": 0, "an": 150_000}},
+    {"variant_id": "17-43045701-C-T", "consequence": "synonymous_variant", "hgvsp": "p.Ala1671=", "transcript_id": "ENST00000357654",
+     "exome": {"ac": 5, "an": 1_000_000}, "genome": None},
+]}}}
+
+
+def _homolog(species, target_seq, perc_id, source_seq=None):
+    return {"type": "ortholog_one2one",
+            "source": {"species": "homo_sapiens", "protein_id": "ENSP00000350283", "align_seq": source_seq or PROTEIN_SEQ},
+            "target": {"species": species, "protein_id": f"ENSP_{species}", "align_seq": target_seq, "perc_id": perc_id}}
+
+
+def _mutate(seq, pos, aa):
+    return seq[:pos - 1] + aa + seq[pos:]
+
+
+# Human gets a gap column before residue 1660 in the fly alignment, to check the column mapping.
+_FLY_HUMAN = PROTEIN_SEQ[:1659] + "-" + PROTEIN_SEQ[1659:]
+_FLY = _mutate(PROTEIN_SEQ, 1667, "V")[:1659] + "K" + _mutate(PROTEIN_SEQ, 1667, "V")[1659:]
+COMPARA = {"data": [{"id": "ENSG00000012048", "homologies": [
+    _homolog("pan_troglodytes", PROTEIN_SEQ, 99.0),
+    _homolog("mus_musculus", PROTEIN_SEQ, 72.0),
+    _homolog("mus_musculus", _mutate(PROTEIN_SEQ, 1667, "A"), 40.0),  # weaker paralogue-like hit, ignored
+    _homolog("gallus_gallus", _mutate(PROTEIN_SEQ, 1667, "S"), 55.0),
+    _homolog("danio_rerio", _mutate(PROTEIN_SEQ, 1667, "I"), 41.0),
+    _homolog("drosophila_melanogaster", _FLY, 20.0, source_seq=_FLY_HUMAN),
+    _homolog("saccharomyces_cerevisiae", _mutate(PROTEIN_SEQ, 1667, "-"), 12.0),
+    _homolog("felis_catus", PROTEIN_SEQ, 80.0),  # not in the panel
+]}]}
+PHYLOP = {"phyloP100way": [{"start": p - 1, "end": p, "value": 6.1 if p == 43045712 else 0.5} for p in range(43045687, 43045738)]}
+PHASTCONS = {"phastCons100way": {"chr17": [{"start": 43045700, "end": 43045720, "value": 0.98}]}}
+
+
+def fake_esmfold(sequence: str) -> str:
+    wildtype_window = PROTEIN_SEQ[1616:1717]
+    if sequence == wildtype_window:
+        return fake_pdb(sequence, plddt=0.82)
+    return fake_pdb(sequence, plddt=0.74, rotate=True, bump_at=51)  # the mutant: moved, residue 51 = p.1667
+
+
+# Gene context: gnomAD constraint, ClinGen downloads (validity CSV, dosage TSV), Monarch causal links.
+GNOMAD_CONSTRAINT = {"data": {"gene": {"symbol": "BRCA1", "gnomad_constraint": {
+    "pli": 0.0, "oe_lof": 0.66, "oe_lof_lower": 0.52, "oe_lof_upper": 0.84, "oe_mis": 0.88, "oe_mis_upper": 0.93,
+    "mis_z": 1.52, "lof_z": 2.9, "obs_lof": 48, "exp_lof": 72.6, "obs_mis": 1110, "exp_mis": 1262.4, "flags": []}}}}
+CLINGEN_VALIDITY_CSV = """"CLINGEN GENE DISEASE VALIDITY CURATIONS"
+"FILE CREATED: 2026-10-01"
+"WEBPAGE: https://search.clinicalgenome.org/kb/gene-validity"
+"++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++"
+"GENE SYMBOL","GENE ID (HGNC)","DISEASE LABEL","DISEASE ID (MONDO)","MOI","SOP","CLASSIFICATION","ONLINE REPORT","CLASSIFICATION DATE","GCEP"
+"++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++","++++++++++"
+"BRCA1","HGNC:1100","Fanconi anemia, complementation group S","MONDO:0054748","AR","SOP7","Limited","https://search.clinicalgenome.org/kb/gene-validity/CGGV:1","2020-01-01T00:00:00.000Z","Fanconi Anemia GCEP"
+"BRCA1","HGNC:1100","hereditary breast ovarian cancer syndrome","MONDO:0003582","AD","SOP7","Definitive","https://search.clinicalgenome.org/kb/gene-validity/CGGV:2","2021-01-01T00:00:00.000Z","Hereditary Breast GCEP"
+"TP53","HGNC:11998","Li-Fraumeni syndrome","MONDO:0018875","AD","SOP7","Definitive","https://search.clinicalgenome.org/kb/gene-validity/CGGV:3","2021-01-01T00:00:00.000Z","Hereditary Cancer GCEP"
+"""
+CLINGEN_DOSAGE_TSV = """#ClinGen Gene Curation Results
+#03 Oct,2026
+#Genomic Locations are reported on GRCh38 (hg38): GCF_000001405.36
+#https://www.ncbi.nlm.nih.gov/projects/genome/assembly/grc/human/
+#Gene Symbol	Gene ID	cytoBand	Genomic Location	Haploinsufficiency Score	Haploinsufficiency Description	Triplosensitivity Score	Triplosensitivity Description	Date Last Evaluated
+BRCA1	672	17q21.31	chr17:43044295-43125483	3	Sufficient Evidence for Haploinsufficiency	1	Little Evidence for Triplosensitivity	2023-02-01
+TP53	7157	17p13.1	chr17:7661779-7687538	3	Sufficient Evidence for Haploinsufficiency	0	No Evidence	2023-02-01
+"""
+MONARCH_BRCA1 = {"limit": 50, "offset": 0, "total": 2, "items": [
+    {"subject": "HGNC:1100", "object": "MONDO:0054748", "object_label": "Fanconi anemia, complementation group S",
+     "primary_knowledge_source": "infores:omim", "category": "biolink:CausalGeneToDiseaseAssociation"},
+    {"subject": "HGNC:1100", "object": "MONDO:0011450", "object_label": "breast-ovarian cancer, familial, susceptibility to, 1",
+     "primary_knowledge_source": "infores:omim", "category": "biolink:CausalGeneToDiseaseAssociation"}]}
+
+# MaveDB: the ClinGen Allele Registry gives the CAid, MaveDB the measurements and calibrations.
+ALLELE_REGISTRY = {"@id": "http://reg.genome.network/allele/CA000213", "type": "nucleotide"}
+SGE_URN = "urn:mavedb:00000097-0-1"
+DMS_URN = "urn:mavedb:00000003-a-1"
+MAVEDB_LOOKUP = [{"clingenAlleleId": "CA000213",
+                  "exactMatch": {"clingenAlleleId": "CA000213", "variantEffectMeasurements": [
+                      {"urn": f"{SGE_URN}#2001", "data": {"score_data": {"score": -2.1}}, "hgvsNt": "NM_007294.3:c.5000C>T",
+                       "hgvsPro": None, "scoreSet": {"urn": SGE_URN, "title": "BRCA1 saturation genome editing"}}]},
+                  "equivalentNt": [],
+                  "equivalentAa": [{"clingenAlleleId": "CA999999", "variantEffectMeasurements": [
+                      {"urn": f"{DMS_URN}#55", "data": {"score_data": {"score": 0.4}}, "hgvsNt": None, "hgvsPro": "p.Thr1667Ile",
+                       "scoreSet": {"urn": DMS_URN, "title": "BRCA1 BRCT homology-directed repair"}}]}]}]
+MAVEDB_SGE = {"urn": SGE_URN, "title": "BRCA1 saturation genome editing", "scoreCalibrations": [
+    {"title": "Research calibration", "researchUseOnly": True, "primary": False, "functionalClassifications": []},
+    {"title": "Findlay 2018 thresholds", "researchUseOnly": False, "primary": True, "functionalClassifications": [
+        {"label": "Functionally abnormal", "functionalClassification": "abnormal", "range": [None, -1.328],
+         "inclusiveLowerBound": False, "inclusiveUpperBound": True,
+         "acmgClassification": {"criterion": "PS3", "evidenceStrength": "STRONG"}, "oddspathsRatio": 24.9},
+        {"label": "Functionally normal", "functionalClassification": "normal", "range": [-0.748, None],
+         "inclusiveLowerBound": True, "inclusiveUpperBound": False,
+         "acmgClassification": {"criterion": "BS3", "evidenceStrength": "STRONG"}, "oddspathsRatio": 0.03}]}]}
+MAVEDB_DMS = {"urn": DMS_URN, "title": "BRCA1 BRCT homology-directed repair", "scoreCalibrations": []}
+MAVEDB_SGE_SCORES = "accession,hgvs_nt,hgvs_splice,hgvs_pro,score\n" + "".join(
+    f"{SGE_URN}#{i},c.{i}A>G,NA,NA,{(-3 + 4 * (i % 50) / 50):.3f}\n" for i in range(400)) + f"{SGE_URN}#999,c.1A>T,NA,NA,NA\n"
+
+
+def fake_http(request: httpx.Request) -> httpx.Response:
+    url = str(request.url)
+    if "rest.ensembl.org/sequence/id/ENSP00000350283" in url:
+        return httpx.Response(200, json={"id": "ENSP00000350283", "seq": PROTEIN_SEQ})
+    if "rest.ensembl.org/overlap/region/human/17:" in url:
+        return httpx.Response(200, json=ENSEMBL_OVERLAP)
+    if "rest.ensembl.org/homology/id/human/ENSG00000012048" in url:
+        return httpx.Response(200, json=COMPARA)
+    if "api.genome.ucsc.edu/getData/track" in url:
+        return httpx.Response(200, json=PHYLOP if "phyloP100way" in url else PHASTCONS)
+    if "rest.uniprot.org/uniprotkb/P38398.json" in url:
+        return httpx.Response(200, json=UNIPROT_ENTRY)
+    if "alphafold.ebi.ac.uk/api/prediction/P38398" in url:
+        return httpx.Response(200, json=[{"entryId": "AF-P38398-F1", "uniprotAccession": "P38398", "uniprotSequence": PROTEIN_SEQ,
+                                          "pdbUrl": "https://alphafold.ebi.ac.uk/files/AF-P38398-F1-model_v4.pdb"}])
+    if url.endswith("AF-P38398-F1-model_v4.pdb"):
+        return httpx.Response(200, text=fake_pdb(PROTEIN_SEQ, plddt=lambda i: [95, 85, 60, 40][i // 40 % 4]))
+    if "gnomad" in url and b"Constraint" in request.content:
+        return httpx.Response(200, json=GNOMAD_CONSTRAINT)
+    if "gene-validity/download" in url:
+        return httpx.Response(200, text=CLINGEN_VALIDITY_CSV)
+    if "ClinGen_gene_curation_list_GRCh38.tsv" in url:
+        return httpx.Response(200, text=CLINGEN_DOSAGE_TSV)
+    if "api-v3.monarchinitiative.org/v3/api/association" in url:
+        return httpx.Response(200, json=MONARCH_BRCA1 if "HGNC%3A1100" in url or "HGNC:1100" in url else {"items": []})
+    if "reg.genome.network/allele" in url:
+        return httpx.Response(200, json=ALLELE_REGISTRY)
+    if "api.mavedb.org/api/v1/variants/clingen-allele-id-lookups" in url:
+        return httpx.Response(200, json=MAVEDB_LOOKUP)
+    if f"api.mavedb.org/api/v1/score-sets/{SGE_URN}/scores" in url:
+        return httpx.Response(200, text=MAVEDB_SGE_SCORES)
+    if f"api.mavedb.org/api/v1/score-sets/{DMS_URN}/scores" in url:
+        return httpx.Response(200, text="accession,score\n")
+    if f"api.mavedb.org/api/v1/score-sets/{SGE_URN}" in url:
+        return httpx.Response(200, json=MAVEDB_SGE)
+    if f"api.mavedb.org/api/v1/score-sets/{DMS_URN}" in url:
+        return httpx.Response(200, json=MAVEDB_DMS)
+    if "biohub.ai/esm/protein/api/v1alpha1/features/" in url:
+        idx = int(url.rstrip("/").rsplit("/", 1)[1])
+        return httpx.Response(200, json={"description": f"Feature {idx}: residue {chr(idx // 7)} in a helix", "top_100_uniref_ids": ["UniRef50_X"]})
+    if "esmatlas.com/foldSequence" in url:
+        return httpx.Response(200, text=fake_esmfold(request.content.decode()))
+    if "rest.ensembl.org/vep" in url:
+        if REJECT_PLUGINS and b'"REVEL"' in request.content:
+            return httpx.Response(400, json={"error": "unknown plugin"})
+        return httpx.Response(200, json=VEP_JSON)
+    if "gnomad" in url and b"GeneVariants" in request.content:
+        return httpx.Response(200, json=GNOMAD_GENE)
+    if "gnomad" in url:
+        body = json.loads(request.content)
+        found = body["variables"]["variantId"] == "17-43045712-G-A"
+        return httpx.Response(200, json=GNOMAD_FOUND if found else GNOMAD_MISSING)
+    if "esearch" in url and "db=clinvar" in url and "missense" in url:
+        return httpx.Response(200, json=CLINVAR_MISSENSE_SEARCH)
+    if "esummary" in url and "db=clinvar" in url and "id=1%2C2" in url:
+        return httpx.Response(200, json=CLINVAR_MISSENSE_SUMMARY)
+    if "esearch" in url and "db=clinvar" in url:
+        return httpx.Response(200, json=CLINVAR_SEARCH)
+    if "esummary" in url and "db=clinvar" in url:
+        return httpx.Response(200, json=CLINVAR_SUMMARY)
+    if "esearch" in url and "db=pubmed" in url:
+        return httpx.Response(200, json=PUBMED_SEARCH)
+    if "efetch" in url:
+        return httpx.Response(200, text=PUBMED_XML)
+    return httpx.Response(404)
+
+
+_RealAsyncClient = httpx.AsyncClient
+REJECT_PLUGINS = False
+
+
+def patched_http():
+    return mock.patch.object(registry.httpx, "AsyncClient",
+                             lambda **kw: _RealAsyncClient(transport=httpx.MockTransport(fake_http)))
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class AcmgTests(unittest.TestCase):
+    def test_combining_rules(self):
+        self.assertEqual(classify([("PVS1", None), ("PM2", None)]), "Likely pathogenic")
+        self.assertEqual(classify([("PVS1", None), ("PS3", None)]), "Pathogenic")
+        self.assertEqual(classify([("PVS1", None), ("PM2", "supporting")]), "Likely pathogenic")  # ClinGen SVI
+        self.assertEqual(classify([("PM2", "supporting"), ("PP3", None)]), "Uncertain significance")
+        self.assertEqual(classify([("PM1", None), ("PM2", None), ("PM5", None)]), "Likely pathogenic")
+        self.assertEqual(classify([("BP4", "very_strong")]), "Benign")  # counts as two strong
+        self.assertEqual(classify([("PVS1", None), ("PS3", "very_strong")]), "Pathogenic")
+        self.assertEqual(classify_points([("PVS1", None), ("PM2", None)]), "Pathogenic")  # 10 points
+        self.assertEqual(classify_points([("PVS1", "strong"), ("PM2", "supporting")]), "Uncertain significance")
+        self.assertEqual(classify_points([("PP3", None), ("BA1", None)]), "Benign")
+        self.assertEqual(classify([("BA1", None)]), "Benign")
+        self.assertEqual(classify([("BS1", None), ("BP4", None)]), "Likely benign")
+        self.assertEqual(classify([("PS3", None), ("PS4", None), ("BS1", None), ("BS2", None)]), "Uncertain significance")
+        self.assertEqual(classify([]), "Uncertain significance")
+
+
+class SkillTests(unittest.TestCase):
+    def setUp(self):
+        self.ctx = CaseContext(variant=BRCA1)
+
+    def test_registry_finds_skills(self):
+        self.assertTrue({"ensembl_vep", "gnomad", "clinvar", "pubmed_literature"} <= set(registry.all_skills()))
+        self.assertEqual([t["name"] for t in registry.tool_specs(["gnomad", "nope"])], ["gnomad"])
+
+    def test_vep_annotates_and_shares_gene(self):
+        with patched_http():
+            result = run(registry.run("ensembl_vep", self.ctx))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.evidence[0].data["gene"], "BRCA1")  # MANE transcript wins
+        self.assertEqual(self.ctx.annotations["rsids"], ["rs80357000"])
+        self.assertIn("p.Thr1667Ile", result.evidence[0].summary)
+        scores = {sc.tool: sc for sc in result.evidence[0].scores}
+        self.assertEqual(scores["REVEL"].direction, "pathogenic")
+        self.assertEqual(scores["CADD"].direction, "pathogenic")
+        self.assertEqual(scores["AlphaMissense"].direction, "pathogenic")
+        self.assertEqual(scores["SpliceAI"].direction, "benign")
+        self.assertEqual(scores["SIFT"].display, "deleterious (0.01)")
+
+    def test_vep_retries_without_plugins_when_rejected(self):
+        global REJECT_PLUGINS
+        REJECT_PLUGINS = True
+        try:
+            with patched_http():
+                result = run(registry.run("ensembl_vep", CaseContext(variant=BRCA1)))
+        finally:
+            REJECT_PLUGINS = False
+        self.assertTrue(result.ok, result.error)
+
+    def test_gnomad_found_and_absent(self):
+        with patched_http():
+            found = run(registry.run("gnomad", self.ctx))
+            other = CaseContext(variant=BRCA1.model_copy(update={"alt": "T"}))
+            absent = run(registry.run("gnomad", other))
+        self.assertAlmostEqual(found.evidence[0].data["af"], 2 / 1_150_000)
+        self.assertEqual(found.evidence[0].scores[0].acmg, "PM2")
+        self.assertEqual(absent.evidence[0].scores[0].display, "absent")
+        self.assertFalse(absent.evidence[0].data["found"])
+        self.assertIn("Absent", absent.evidence[0].summary)
+
+    def test_clinvar_separates_exact_from_same_position(self):
+        with patched_http():
+            result = run(registry.run("clinvar", self.ctx))
+        self.assertEqual(result.evidence[0].data["match"], "exact")
+        self.assertIn("Pathogenic", result.evidence[0].summary)
+        self.assertEqual(result.evidence[0].scores[0].display, "Pathogenic (★★)")
+        self.assertEqual(result.evidence[1].data["match"], "position")
+
+    def test_pubmed_query_and_parse(self):
+        self.ctx.annotations.update({"gene": "BRCA1", "hgvsp": "ENSP1:p.Thr1667Ile", "rsids": ["rs80357000"]})
+        self.assertIn('BRCA1[tiab] AND ("p.Thr1667Ile"', default_query(self.ctx))
+        with patched_http():
+            result = run(registry.run("pubmed_literature", self.ctx, {"max_results": 3}))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.evidence[1].data["pmid"], "111")
+        self.assertIn("homologous recombination", result.evidence[1].summary)
+
+    def test_bad_arguments_and_network_errors_do_not_raise(self):
+        result = run(registry.run("gnomad", self.ctx, {"bogus": 1}))
+        self.assertFalse(result.ok)
+        failing = lambda **kw: _RealAsyncClient(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ConnectError("blocked"))))
+        with mock.patch.object(registry.httpx, "AsyncClient", failing):
+            result = run(registry.run("gnomad", self.ctx))
+        self.assertFalse(result.ok)
+        self.assertIn("unreachable", result.error)
+
+
+class ScriptedLLM:
+    """Plays back replies; records what it was sent."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+        self.profile = {"model": "scripted"}
+
+    async def complete(self, system, messages, tools, want_json=False):
+        self.calls.append({"system": system, "messages": list(messages), "tools": [t["name"] for t in tools]})
+        return self.replies.pop(0)
+
+
+VALID_LITERATURE = json.dumps({"summary": "One functional study reports abolished homologous recombination (PMID 111).",
+                               "literature": [{"pmid": "PMID: 111", "stance": "Likely pathogenic", "finding": "Abolished HR.",
+                                               "functional": "loss of function", "probands": "2 patients"},
+                                              {"pmid": "999", "stance": "unrelated", "finding": "Other gene."}]})
+
+
+class ChainTests(unittest.TestCase):
+    def test_rules_decide_and_the_model_only_summarises_literature(self):
+        scripted = ScriptedLLM([
+            LLMReply(text="These papers look pathogenic to me"),  # not JSON: must be retried
+            LLMReply(text=f"```json\n{VALID_LITERATURE}\n```"),
+        ])
+        events = []
+
+        async def emit(type_, data):
+            events.append((type_, data))
+
+        chain = chain_mod.load_chain("default")
+        with patched_http(), \
+                mock.patch.object(runner_mod, "make_client", lambda profile: scripted), \
+                mock.patch.object(chain_mod, "llm_problems", lambda c: {}):
+            result = run(chain_mod.run_chain(chain, CaseContext(variant=BRCA1), emit))
+
+        self.assertEqual(result["errors"], [])
+        # BRCA1 c.5000C>T fixture: REVEL 0.810 (PP3 moderate), SGE abnormal and PMID 111 (one PS3 strong),
+        # AF 1.7e-6 (PM2 moderate), 2 patients in PMID 111 (PS4 moderate)
+        codes = {c["code"]: c["strength"] for c in result["acmg"]["criteria"]}
+        self.assertEqual(codes, {"PM2": "supporting", "PP3": "moderate", "PS3": "strong", "PS4": "moderate"})
+        self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")  # 9 ClinGen points
+        self.assertEqual(result["acmg"]["source"], "rules")
+        self.assertIn("PMID 111", result["literature_summary"])
+        lit = {p["pmid"]: p for p in result["literature"]}
+        self.assertEqual((lit["111"]["stance"], lit["111"]["retrieved"], lit["111"]["year"]), ("pathogenic", True, "2020"))
+        self.assertEqual((lit["999"]["stance"], lit["999"]["retrieved"]), ("not_about_variant", False))
+        self.assertIsNone(result["report"])
+        types = [t for t, _ in events]
+        self.assertIn("agent_retry", types)
+        # Missense: the PVS1 helper does not fit, so it is not prefetched.
+        self.assertEqual([d["skill"] for t, d in events if t == "tool_call"],
+                         ["ensembl_vep", "gnomad", "clinvar", "gene_context", "mavedb_functional", "pubmed_literature"])
+        # The model only sees the annotation and the papers, and gets no tools.
+        prompt = scripted.calls[0]["messages"][0]["content"]
+        self.assertIn("[pubmed_literature]", prompt)
+        self.assertNotIn("[gnomad]", prompt)
+        self.assertEqual(scripted.calls[0]["tools"], [])
+
+    def test_no_llm_configured_still_classifies(self):
+        events = []
+
+        async def emit(type_, data):
+            events.append(type_)
+
+        with patched_http(), mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            result = run(chain_mod.run_chain(chain_mod.load_chain("default"), CaseContext(variant=BRCA1), emit))
+        self.assertIn("llm_unavailable", events)
+        self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")
+        self.assertIsNone(result["literature_summary"])
+        self.assertTrue(result["literature"])  # papers are listed without a model
+        self.assertIsNone(result["literature"][0]["stance"])
+
+
+class AdapterTests(unittest.TestCase):
+    def test_text_tool_call_recovery_for_small_models(self):
+        calls = text_tool_calls('Sure! {"name": "gnomad", "arguments": {}}', ["gnomad"])
+        self.assertEqual(calls[0].name, "gnomad")
+        self.assertEqual(text_tool_calls('{"name": "rm_rf", "arguments": {}}', ["gnomad"]), [])
+
+    def _history(self):
+        call = ToolCall(id="c1", name="gnomad", arguments={})
+        return [
+            {"role": "user", "content": "case"},
+            {"role": "assistant", "content": "", "tool_calls": [call], "raw": None},
+            {"role": "tool", "tool_call_id": "c1", "name": "gnomad", "content": "AF 0", "is_error": False},
+            {"role": "user", "content": "answer now"},
+        ]
+
+    def test_anthropic_messages_merge_tool_results_and_text(self):
+        client = AnthropicClient.__new__(AnthropicClient)
+        out = client._messages(self._history())
+        self.assertEqual([m["role"] for m in out], ["user", "assistant", "user"])
+        self.assertEqual([b["type"] for b in out[2]["content"]], ["tool_result", "text"])
+        self.assertEqual(out[1]["content"][0]["type"], "tool_use")
+
+    def test_openai_messages(self):
+        client = OpenAIClient.__new__(OpenAIClient)
+        out = client._messages("sys", self._history())
+        self.assertEqual([m["role"] for m in out], ["system", "user", "assistant", "tool", "user"])
+        self.assertEqual(out[2]["tool_calls"][0]["function"]["name"], "gnomad")
+
+
+class JobsApiTests(unittest.TestCase):
+    def test_variant_job_runs_and_streams(self):
+        from fastapi.testclient import TestClient
+
+        import jobs
+        import main
+
+        with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
+                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), TestClient(main.app) as client:
+            job_id = client.post("/jobs", json={"variant": "NM_007294.4:c.5000C>T", "hpo_terms": ["HP:0003002"]}).json()["job_id"]
+            for _ in range(100):
+                job = client.get(f"/jobs/{job_id}").json()
+                if job["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(job["results"][0]["variant"]["build_variant_id"], "GRCh38-17-43045712-G-A")
+            stream = client.get(f"/jobs/{job_id}/events").text
+            self.assertIn('"type": "job_finished"', stream)
+            self.assertEqual({s["name"] for s in client.get("/skills").json()} >= {"gnomad", "clinvar"}, True)
+            self.assertEqual(client.get("/chains").json()[0]["name"], "default")
+
+            # The finished job is in the history and reopens after a restart, toolbox included.
+            saved = next(e for e in client.get("/history").json() if e["id"] == job_id)
+            self.assertEqual(saved["input"], "NM_007294.4:c.5000C>T")
+            self.assertEqual(saved["variants"][0]["gene"], "BRCA1")
+            jobs._jobs.clear()
+            reopened = client.get(f"/jobs/{job_id}").json()
+            self.assertEqual(reopened["results"], job["results"])
+            self.assertEqual(len(reopened["events"]), len(job["events"]))
+            tool = client.post(f"/jobs/{job_id}/tools/gnomad", json={}).json()
+            self.assertTrue(tool["ok"], tool.get("error"))
+            self.assertEqual(client.delete(f"/history/{job_id}").json(), {"deleted": True})
+            self.assertEqual(client.get(f"/jobs/{job_id}").status_code, 404)
+
+    def test_settings_hide_secrets(self):
+        from fastapi.testclient import TestClient
+
+        import main
+
+        with TestClient(main.app) as client:
+            view = client.put("/settings", json={"secrets": {"NCBI_API_KEY": "abc123"}}).json()
+        self.assertIs(view["secrets"]["NCBI_API_KEY"], True)
+        self.assertNotIn("abc123", json.dumps(view))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class AlphaGenomeAviTests(unittest.TestCase):
+    """The Atlas is faked: query_variant returns AnnData shaped like the SDK's."""
+
+    def fake_results(self):
+        import anndata
+        import numpy as np
+        import pandas as pd
+
+        avi = anndata.AnnData(X=np.array([[0.73]], dtype=np.float32), obs=pd.DataFrame(index=["0"]),
+                              var=pd.DataFrame(index=["0"]), layers={"quantiles": np.array([[0.995]], dtype=np.float32)})
+        fi = anndata.AnnData(X=np.array([[0.02, -0.41, 0.15]], dtype=np.float32), obs=pd.DataFrame(index=["0"]),
+                             var=pd.DataFrame({"name": ["fi_ALPHAMISSENSE", "fi_MERGED_SPLICING", "fi_CACTUS_241_WAY"]},
+                                              index=["0", "1", "2"]))
+        return {"AVI_SCORE": avi, "AVI_SCORE_FEATURE_IMPORTANCE": fi}
+
+    def test_avi_scores_and_key_from_settings(self):
+        from skills import alphagenome_avi
+
+        seen = {}
+
+        class FakeAtlas:
+            def query_variant(inner, variant, requested_scorers):
+                seen["variant"], seen["scorers"] = str(variant), requested_scorers
+                return self.fake_results()
+
+        def fake_client(api_key):
+            seen["key"] = api_key
+            return FakeAtlas()
+
+        with mock.patch.dict(os.environ, {"ALPHAGENOME_API_KEY": "test-key"}), \
+                mock.patch.object(alphagenome_avi, "_atlas_client", fake_client):
+            self.assertTrue(registry.is_available("alphagenome_avi"))
+            result = run(registry.run("alphagenome_avi", CaseContext(variant=BRCA1)))
+
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(seen, {"key": "test-key", "variant": "chr17:43045712:G>A",
+                                "scorers": ["AVI_SCORE", "AVI_SCORE_FEATURE_IMPORTANCE"]})
+        scores = {s.name: s for s in result.evidence[0].scores}
+        self.assertAlmostEqual(scores["Phred"].value, 23.01, places=1)  # quantile 0.995 = top 0.5%
+        self.assertEqual(scores["Phred"].direction, "pathogenic")
+        self.assertEqual(scores["top modality"].display, "Merged Splicing (-0.41)")
+        self.assertIn("top 0.5% of SNVs", result.evidence[0].summary)
+
+    def test_old_alphagenome_without_atlas_is_reported_not_crashed(self):
+        skill = registry.get("alphagenome_avi")
+        with mock.patch.dict(os.environ, {"ALPHAGENOME_API_KEY": "k"}), \
+                mock.patch.object(skill, "required_packages", {"alphagenome.no_such_module": "alphagenome>=0.9.0"}):
+            self.assertFalse(registry.is_available("alphagenome_avi"))
+            info = next(s for s in registry.describe() if s["name"] == "alphagenome_avi")
+            result = run(registry.run("alphagenome_avi", CaseContext(variant=BRCA1)))
+        self.assertEqual(info["missing_packages"], ["alphagenome>=0.9.0"])
+        self.assertFalse(result.ok)
+        self.assertIn("pip install -U 'alphagenome>=0.9.0'", result.error)
+
+    def test_avi_needs_key_and_snv(self):
+        with mock.patch.dict(os.environ, {"ALPHAGENOME_API_KEY": ""}):
+            self.assertFalse(registry.is_available("alphagenome_avi"))
+        indel = BRCA1.model_copy(update={"ref": "GA", "alt": "G"})
+        with mock.patch.dict(os.environ, {"ALPHAGENOME_API_KEY": "k"}):
+            result = run(registry.run("alphagenome_avi", CaseContext(variant=indel)))
+        self.assertFalse(result.ok)
+        self.assertIn("single-nucleotide", result.error)

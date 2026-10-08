@@ -29,26 +29,26 @@
   }
 
   .dark {
-    /* Dark Theme: Dark Grey + Green */
+    /* Dark Theme: Dark Grey + light grey */
     --background: 220 10% 5%;           /* dark grey */
-    --foreground: 120 20% 92%;
+    --foreground: 0 0% 92%;
     --card: 210 10% 16%;
-    --card-foreground: 120 20% 92%;
+    --card-foreground: 0 0% 92%;
     --popover: 210 10% 16%;
-    --popover-foreground: 120 20% 92%;
-    --primary: 220 15% 17%;              /* green */
+    --popover-foreground: 0 0% 92%;
+    --primary: 220 15% 17%;
     --primary-foreground: 0 0% 100%;
     --secondary: 210 8% 22%;
-    --secondary-foreground: 120 20% 92%;
+    --secondary-foreground: 0 0% 92%;
     --muted: 220 8% 8%;
-    --muted-foreground: 120 10% 70%;
-    --accent: 210 10% 20%;              /* dark green accent */
-    --accent-foreground: 120 20% 92%;
+    --muted-foreground: 0 0% 70%;
+    --accent: 210 10% 20%;              
+    --accent-foreground: 0 0% 92%;
     --destructive: 0 65% 45%;
     --destructive-foreground: 0 0% 100%;
     --border: 210 8% 25%;
     --input: 210 8% 25%;
-    --ring: 142 55% 45%;
+    --ring: 0 0% 75%;              /* light grey */
   }
 }
 @layer base {

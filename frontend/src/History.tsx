@@ -1,0 +1,96 @@
+// Sidebar history: every finished job is saved on the backend and can be reopened.
+import { FileText, X } from 'lucide-react'
+import type { HistoryEntry } from './api'
+
+const DOT: Record<string, string> = {
+  Pathogenic: 'bg-red-600',
+  'Likely pathogenic': 'bg-orange-500',
+  'Uncertain significance': 'bg-zinc-400',
+  'Likely benign': 'bg-emerald-500',
+  Benign: 'bg-emerald-700',
+}
+
+const SHORT: Record<string, string> = {
+  Pathogenic: 'P',
+  'Likely pathogenic': 'LP',
+  'Uncertain significance': 'VUS',
+  'Likely benign': 'LB',
+  Benign: 'B',
+}
+
+function when(seconds: number): string {
+  const d = new Date(seconds * 1000)
+  const today = new Date()
+  return d.toDateString() === today.toDateString()
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString([], { day: 'numeric', month: 'short' })
+}
+
+function title(e: HistoryEntry): string {
+  if (e.kind === 'vcf') return e.input || 'VCF'
+  const v = e.variants[0]
+  if (!v) return e.input || e.id
+  const change = (v.hgvsp || v.hgvsc)?.split(':').pop()
+  return v.gene ? `${v.gene} ${change ?? ''}`.trim() : v.build_variant_id
+}
+
+function subtitle(e: HistoryEntry): string {
+  if (e.kind === 'vcf') return `${e.variants.length} variant${e.variants.length === 1 ? '' : 's'} interpreted`
+  if (e.status === 'error' && !e.variants.length) return `${e.input ?? ''} · failed`
+  return e.variants[0]?.build_variant_id ?? e.input ?? ''
+}
+
+export function HistoryPanel({ entries, activeId, onOpen, onDelete }: {
+  entries: HistoryEntry[]
+  activeId: string | null
+  onOpen: (e: HistoryEntry) => void
+  onDelete: (e: HistoryEntry) => void
+}) {
+  return (
+    <section className="space-y-1 px-3 pt-5 text-sm" aria-label="History">
+      <h3 className="px-1 font-medium">History</h3>
+      {!entries.length && <p className="px-1 text-xs text-muted-foreground">Interpreted variants appear here.</p>}
+      <ul className="space-y-0.5">
+        {entries.map((e) => {
+          const classes = e.variants.map((v) => v.classification).filter((c): c is string => !!c)
+          return (
+            <li key={e.id} className="group relative">
+              <button
+                type="button"
+                onClick={() => onOpen(e)}
+                aria-current={e.id === activeId ? 'true' : undefined}
+                className={`w-full rounded-md px-2 py-1.5 pr-7 text-left outline-none transition-colors hover:bg-accent focus-visible:bg-accent ${
+                  e.id === activeId ? 'bg-accent' : ''
+                }`}
+              >
+                <div className="flex items-center gap-1.5">
+                  {e.kind === 'vcf' && <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />}
+                  <span className="truncate font-medium">{title(e)}</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  {e.kind !== 'vcf' && classes[0] && (
+                    <span className="flex shrink-0 items-center gap-1" title={classes[0]}>
+                      <span className={`h-2 w-2 rounded-full ${DOT[classes[0]] ?? 'bg-zinc-400'}`} />
+                      {SHORT[classes[0]] ?? classes[0]}
+                    </span>
+                  )}
+                  <span className="truncate font-mono">{subtitle(e)}</span>
+                  <span className="ml-auto shrink-0">{when(e.created_at)}</span>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDelete(e)}
+                aria-label={`Remove ${title(e)} from history`}
+                title="Remove from history"
+                className="absolute right-1 top-1.5 rounded p-0.5 text-muted-foreground opacity-0 outline-none hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </section>
+  )
+}

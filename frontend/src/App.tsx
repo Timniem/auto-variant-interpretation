@@ -3,9 +3,15 @@ import { Button } from "./ui/button";
 import { ThemeToggle } from "./ThemeToggle";
 import { useTheme } from '@/theme';
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
-import { ArrowUp, Plus, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { ArrowUp, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { CasePanel, SettingsDialog } from "./Settings";
+import { HistoryPanel } from "./History";
+import { Dots } from "./Dots";
+import { ScoreView, statusLine } from "./Results";
+import { ToolboxView } from "./Toolbox";
+import { api, type HistoryEntry, type JobEvent, type NormalizedVariant, type VariantResult } from "./api";
 
-type Mode = 'scores' | 'tracks';
+type Mode = 'scores' | 'toolbox';
 
 const SIDEBAR_DEFAULT = 256;
 const SIDEBAR_MIN = 200;
@@ -22,8 +28,23 @@ export default function App() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT);
   const [isResizing, setIsResizing] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [build, setBuild] = useState("");
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [events, setEvents] = useState<JobEvent[]>([]);
+  const [results, setResults] = useState<VariantResult[]>([]);
+  const [pending, setPending] = useState<NormalizedVariant[]>([]);
+  const [running, setRunning] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [error, setError] = useState("");
   const sidebarRef = useRef<HTMLElement>(null);
+  const closeStreamRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => closeStreamRef.current?.(), []);
+
+  const loadHistory = useCallback(() => {
+    api.history().then(setHistory).catch(() => {});
+  }, []);
+  useEffect(loadHistory, [loadHistory]);
 
   // Handle window resize to collapse sidebar on small screens
   useEffect(() => {
@@ -88,16 +109,72 @@ export default function App() {
     }
   };
 
-  const handleRun = () => {
-    console.log("Running interpretation for:", variant);
+  const reset = () => {
+    closeStreamRef.current?.();
+    setEvents([]);
+    setResults([]);
+    setJobId(null);
+    setPending([]);
+    setError("");
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      console.log("Uploaded file:", file.name);
+  // Follow a job's event stream. A finished or saved job replays all its events
+  // from the start, so reopening one from the history shows it exactly as it ran.
+  const follow = (job_id: string) => {
+    setJobId(job_id);
+    setRunning(true);
+    closeStreamRef.current = api.watchJob(
+      job_id,
+      (event) => {
+        setEvents((prev) => [...prev, event]);
+        if (event.type === "normalized") {
+          setPending((prev) => [...prev, ...(event.variants as NormalizedVariant[])]);
+        } else if (event.type === "variant_result") {
+          setResults((prev) => [...prev, event.result as VariantResult]);
+        }
+      },
+      () => {
+        setRunning(false);
+        loadHistory();
+      },
+    );
+  };
+
+  const startJob = async (create: () => Promise<{ job_id: string }>) => {
+    reset();
+    setRunning(true);
+    try {
+      const { job_id } = await create();
+      follow(job_id);
+    } catch (e) {
+      setError((e as Error).message);
+      setRunning(false);
     }
   };
+
+  const openSaved = (entry: HistoryEntry) => {
+    if (entry.id === jobId) return;
+    reset();
+    setVariant(entry.input ?? "");
+    follow(entry.id);
+    if (window.innerWidth < 640) setIsSidebarCollapsed(true);
+  };
+
+  const deleteSaved = async (entry: HistoryEntry) => {
+    setHistory((prev) => prev.filter((e) => e.id !== entry.id));
+    try {
+      await api.deleteHistory(entry.id);
+    } catch {
+      loadHistory();
+    }
+  };
+
+  const handleRun = () => {
+    if (!variant.trim() || running) return;
+    startJob(() => api.createJob(variant.trim(), build));
+  };
+
+  const hasOutput = events.length > 0 || !!error;
 
   return (
     <div className="flex h-screen w-full">
@@ -116,7 +193,7 @@ export default function App() {
         <div className="h-full flex flex-col" style={{ width: sidebarWidth }}>
           {/* Sidebar header: title + collapse button, aligned with the top bar */}
           <div className="flex items-center justify-between p-2 pl-4">
-            <span className="font-medium">Settings</span>
+            <span className="font-medium">Variant interpreter</span>
             <Button
               onClick={toggleSidebar}
               variant="ghost"
@@ -133,9 +210,19 @@ export default function App() {
             <Tabs value={mode} onValueChange={(v) => setMode(v as Mode)}>
               <TabsList id="mode" className="grid w-full grid-cols-2">
                 <TabsTrigger value="scores">Score</TabsTrigger>
-                <TabsTrigger value="tracks">Explain</TabsTrigger>
+                <TabsTrigger value="toolbox">Toolbox</TabsTrigger>
               </TabsList>
             </Tabs>
+          </div>
+
+          <div className="pt-4 flex-1 min-h-0 overflow-y-auto">
+            <CasePanel build={build} setBuild={setBuild} />
+            <HistoryPanel entries={history} activeId={jobId} onOpen={openSaved} onDelete={deleteSaved} />
+          </div>
+
+          {/* Settings live in a popup so the sidebar stays about the case */}
+          <div className="border-t p-2">
+            <SettingsDialog />
           </div>
         </div>
 
@@ -185,8 +272,8 @@ export default function App() {
         </div>
 
         {/* Content */}
-        <div className="flex-1 p-6 overflow-auto flex flex-col justify-center">
-          <h2 className="text-xl font-semibold mb-4 text-center">Input Variant</h2>
+        <div className={`flex-1 p-6 overflow-auto flex flex-col ${hasOutput ? '' : 'justify-center'}`}>
+          {!hasOutput && <h2 className="text-xl font-semibold mb-4 text-center">Input Variant</h2>}
 
           {/* Centered input with buttons inside */}
           <div className="flex justify-center items-center">
@@ -194,23 +281,17 @@ export default function App() {
               <input
                 value={variant}
                 onChange={(e) => setVariant(e.target.value)}
-                placeholder="Enter a variant or upload a VCF..."
-                className="w-full rounded-lg bg-background border outline-none px-4 py-3 pr-20"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleRun();
+                }}
+                aria-label="Variant"
+                placeholder="17-43045712-G-A, NM_007294.4:c.68_69del or rs80357906"
+                className="w-full rounded-lg bg-background border outline-none px-4 py-3 pr-12"
               />
-              {/* File upload button (plus icon) */}
-              <Button
-                onClick={() => fileInputRef.current?.click()}
-                className="absolute right-12 top-1/2 -translate-y-1/2 h-8 w-8 p-0"
-                variant="ghost"
-                size="icon"
-                aria-label="Upload VCF"
-              >
-                <Plus className="h-4 w-4" />
-              </Button>
               {/* Run button (up arrow icon) */}
               <Button
                 onClick={handleRun}
-                disabled={!variant.trim()}
+                disabled={!variant.trim() || running}
                 className="absolute right-2 top-1/2 -translate-y-1/2 h-8 w-8 p-0"
                 variant="ghost"
                 size="icon"
@@ -221,14 +302,19 @@ export default function App() {
             </div>
           </div>
 
-          {/* Hidden file input */}
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFileUpload}
-            accept=".vcf"
-            className="hidden"
-          />
+          {hasOutput && (
+            <div className="mx-auto mt-4 w-full max-w-3xl space-y-4">
+              {(error || statusLine(events, running)) && (
+                <p className="text-sm text-muted-foreground" role="status">
+                  {error ? <span className="text-destructive">{error}</span> : <>{statusLine(events, running)}{running && <Dots />}</>}
+                </p>
+              )}
+              {/* Both stay mounted so toolbox results survive switching tabs */}
+              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} /></div>
+              <div hidden={mode !== 'toolbox'}><ToolboxView jobId={jobId} results={results} pending={pending} /></div>
+            </div>
+          )}
+
         </div>
       </div>
     </div>

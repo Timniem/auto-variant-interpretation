@@ -1,0 +1,18 @@
+# Offline examples on toy_reference.fa (a synthetic contig, not a real genome).
+# Lines in the same group describe the same change and must normalize to one key.
+# group	input
+snv	toy-3-A-G
+snv	toy:3 A>G
+snv	toy:g.3A>G
+cag_del	toy-11-GCAG-G
+cag_del	toy:g.12_14del
+cag_del	toy-12-CAG--
+polyA_ins	toy-25-A-AA
+polyA_ins	toy:g.25dup
+polyA_ins	toy:g.20_21insA
+ac_del	toy-36-CAC-C
+ac_del	toy:g.37_38del
+mnv	toy-1-GGA-GCA
+mnv	toy:g.2G>C
+multiallelic	toy	11	.	GCAG	G,GCAGCAG
+ref_mismatch	toy-3-T-G
