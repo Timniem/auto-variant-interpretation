@@ -9,7 +9,17 @@ import { HistoryPanel } from "./History";
 import { Dots } from "./Dots";
 import { ScoreView, statusLine } from "./Results";
 import { ToolboxView } from "./Toolbox";
-import { api, type HistoryEntry, type JobEvent, type NormalizedVariant, type VariantResult } from "./api";
+import { api, RULE_SETS, type HistoryEntry, type JobEvent, type NormalizedVariant, type RuleSet, type VariantResult } from "./api";
+
+const RULE_SET_KEY = "interpreter-rule-set";
+
+function storedRuleSet(): RuleSet {
+  try {
+    const v = localStorage.getItem(RULE_SET_KEY);
+    if (RULE_SETS.some(([k]) => k === v)) return v as RuleSet;
+  } catch { /* storage unavailable */ }
+  return "clingen";
+}
 
 type Mode = 'scores' | 'toolbox';
 
@@ -29,6 +39,11 @@ export default function App() {
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT);
   const [isResizing, setIsResizing] = useState(false);
   const [build, setBuild] = useState("");
+  const [ruleSet, setRuleSetState] = useState<RuleSet>(storedRuleSet);
+  const setRuleSet = (v: RuleSet) => {
+    setRuleSetState(v);
+    try { localStorage.setItem(RULE_SET_KEY, v); } catch { /* storage unavailable */ }
+  };
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [events, setEvents] = useState<JobEvent[]>([]);
   const [results, setResults] = useState<VariantResult[]>([]);
@@ -216,8 +231,8 @@ export default function App() {
           </div>
 
           <div className="pt-4 flex-1 min-h-0 overflow-y-auto">
-            <CasePanel build={build} setBuild={setBuild} />
-            <HistoryPanel entries={history} activeId={jobId} onOpen={openSaved} onDelete={deleteSaved} />
+            <CasePanel build={build} setBuild={setBuild} ruleSet={ruleSet} setRuleSet={setRuleSet} />
+            <HistoryPanel entries={history} activeId={jobId} onOpen={openSaved} onDelete={deleteSaved} ruleSet={ruleSet} />
           </div>
 
           {/* Settings live in a popup so the sidebar stays about the case */}
@@ -310,7 +325,7 @@ export default function App() {
                 </p>
               )}
               {/* Both stay mounted so toolbox results survive switching tabs */}
-              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} /></div>
+              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} ruleSet={ruleSet} /></div>
               <div hidden={mode !== 'toolbox'}><ToolboxView jobId={jobId} results={results} pending={pending} /></div>
             </div>
           )}

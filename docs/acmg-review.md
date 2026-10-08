@@ -20,9 +20,13 @@ PP5, BA1, BS1, BS2, BP1, BP3, BP4, BP6, BP7).
 | PP2 used missense Z only. | Flagged: ACMG 2015 also requires missense to be a common disease mechanism (GeneBe checks this from ClinVar). |
 | PM2 for dominant genes allowed AF ≤ 0.001%; ACMG 2015 says absent. | Flagged (many VCEPs allow a low threshold). |
 
+## Added later
+
+- PS1 / PM5 from ClinVar records at the same residue (see README).
+- ClinVar exact matching fixed for indels in repeats and by HGVS name; "no assertion criteria provided" no longer counts as 1 star.
+
 ## Gaps, not fixed (need data or a decision)
 
-- **PS1 / PM5** (same amino acid change, or another pathogenic missense at the residue): GeneBe takes these from ClinVar. Our ClinVar tool already fetches nearby records, so this is the most valuable next step.
 - **PM1** (hotspot or critical domain): GeneBe counts pathogenic variants in a window or UniProt domain.
 - **BS2** (healthy adult carriers): needs full penetrance; GeneBe uses gnomAD homozygote/allele counts.
 - **BP7** (synonymous, no splice effect, not conserved; Walker 2023) and **BP3** (in-frame in a repeat): need phyloP and repeat annotation.

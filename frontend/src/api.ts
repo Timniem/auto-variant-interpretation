@@ -111,7 +111,21 @@ export type AcmgCriterion = {
   departure?: string | null  // where and why it departs from that guideline
 }
 export type EvidenceCategory = { name: string; sources: string[]; codes: string[]; criteria: string[] }
-export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: 'clingen' | 'acmg2015'; points?: number; table5?: string }
+// The ACMG rule sets the sidebar can pick (backend services/acmg_rules.py FRAMEWORKS); every job is scored with all.
+export type RuleSet = 'clingen' | 'clingen_table5' | 'acmg2015'
+export const RULE_SETS: [RuleSet, string][] = [
+  ['clingen', 'ClinGen SVI, points (Tavtigian)'],
+  ['clingen_table5', 'ClinGen SVI, ACMG 2015 combining'],
+  ['acmg2015', 'ACMG/AMP 2015 (Richards)'],
+]
+
+export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet; points?: number; table5?: string; clinvar?: ClinVarCall | null }
+
+// ClinVar's own classification of this variant: shown beside ours, not counted (ClinGen retired PP5/BP6).
+export type ClinVarCall = {
+  classification: string | null; review_status: string | null; stars: number; accession: string | null; id: string | null
+  agreement?: 'same' | 'same_direction' | 'differs' | null
+}
 
 export type VariantResult = {
   variant: NormalizedVariant
@@ -122,6 +136,7 @@ export type VariantResult = {
   literature: LiteratureOpinion[]
   literature_summary?: string | null
   acmg: AcmgAssessment | null
+  acmg_by_framework?: Partial<Record<RuleSet, AcmgAssessment>>
   report: string | null
   outputs: Record<string, unknown>
   errors: string[]
@@ -135,7 +150,7 @@ export type HistoryEntry = {
   input: string | null
   status: string
   created_at: number
-  variants: { variant_id: string; build_variant_id: string; gene?: string; hgvsp?: string; hgvsc?: string; classification?: string | null }[]
+  variants: { variant_id: string; build_variant_id: string; gene?: string; hgvsp?: string; hgvsc?: string; classification?: string | null; classifications?: Partial<Record<RuleSet, string | null>> }[]
 }
 
 export type SavedJob = { id: string; input: string | null; status: string; results: VariantResult[]; events: JobEvent[] }

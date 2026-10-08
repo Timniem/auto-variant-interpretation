@@ -629,3 +629,19 @@ class AlphaGenomeAviTests(unittest.TestCase):
             result = run(registry.run("alphagenome_avi", CaseContext(variant=indel)))
         self.assertFalse(result.ok)
         self.assertIn("single-nucleotide", result.error)
+
+
+class ClinVarMatchingTests(unittest.TestCase):
+    def test_indel_in_a_repeat_matches_clinvar_canonical_spdi(self):
+        from skills.clinvar import _minimal, _to_spdi
+        # Left-aligned VCF deletion of one C from CC, and ClinVar's SPDI spelling out the whole repeat.
+        self.assertEqual(_to_spdi(43045705, "TC", "T"), _minimal(43045705, "CC", "C"))
+        self.assertEqual(_to_spdi(100, "A", "AT"), _minimal(100, "TT", "TTT"))  # duplication in a TT repeat
+        self.assertEqual(_to_spdi(43045712, "G", "A"), (43045711, "G", "A"))
+
+    def test_names_and_protein_changes_from_titles(self):
+        from skills.clinvar import _hgvs_c, _protein
+        self.assertEqual(_hgvs_c("NM_007294.4(BRCA1):c.5560del (p.Glu1854fs)"), ("NM_007294", "c.5560del"))
+        self.assertEqual(_hgvs_c("NM_007294.3:c.5560del"), ("NM_007294", "c.5560del"))
+        self.assertEqual(_protein("NM_007294.4(BRCA1):c.5000C>T (p.Thr1667Ile)"), ("T", 1667, "I"))
+        self.assertIsNone(_protein("NM_007294.4(BRCA1):c.5560del (p.Glu1854fs)"))

@@ -1,6 +1,7 @@
 // Sidebar history: every finished job is saved on the backend and can be reopened.
 import { FileText, X } from 'lucide-react'
-import type { HistoryEntry } from './api'
+import type { HistoryEntry, RuleSet } from './api'
+import { shortSeq } from './utils'
 
 const DOT: Record<string, string> = {
   Pathogenic: 'bg-red-600',
@@ -31,18 +32,19 @@ function title(e: HistoryEntry): string {
   const v = e.variants[0]
   if (!v) return e.input || e.id
   const change = (v.hgvsp || v.hgvsc)?.split(':').pop()
-  return v.gene ? `${v.gene} ${change ?? ''}`.trim() : v.build_variant_id
+  return shortSeq(v.gene ? `${v.gene} ${change ?? ''}`.trim() : v.build_variant_id)
 }
 
 function subtitle(e: HistoryEntry): string {
   if (e.kind === 'vcf') return `${e.variants.length} variant${e.variants.length === 1 ? '' : 's'} interpreted`
-  if (e.status === 'error' && !e.variants.length) return `${e.input ?? ''} · failed`
-  return e.variants[0]?.build_variant_id ?? e.input ?? ''
+  if (e.status === 'error' && !e.variants.length) return `${shortSeq(e.input ?? '')} · failed`
+  return shortSeq(e.variants[0]?.build_variant_id ?? e.input ?? '')
 }
 
-export function HistoryPanel({ entries, activeId, onOpen, onDelete }: {
+export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
   entries: HistoryEntry[]
   activeId: string | null
+  ruleSet: RuleSet
   onOpen: (e: HistoryEntry) => void
   onDelete: (e: HistoryEntry) => void
 }) {
@@ -52,7 +54,7 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete }: {
       {!entries.length && <p className="px-1 text-xs text-muted-foreground">Interpreted variants appear here.</p>}
       <ul className="space-y-0.5">
         {entries.map((e) => {
-          const classes = e.variants.map((v) => v.classification).filter((c): c is string => !!c)
+          const classes = e.variants.map((v) => v.classifications?.[ruleSet] ?? v.classification).filter((c): c is string => !!c)
           return (
             <li key={e.id} className="group relative">
               <button

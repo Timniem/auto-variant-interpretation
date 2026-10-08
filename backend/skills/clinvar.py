@@ -1,19 +1,61 @@
 """Existing classifications from ClinVar, via NCBI E-utilities."""
 
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
 from ._ncbi import eutil
 from .base import CaseContext, Score, Skill, SkillResult
+from .protein_change import THREE, parse_change
+
+
+FLANK_SNV = 3  # bp searched either side of a substitution: the whole codon, for PS1/PM5
+FLANK_INDEL = 25  # ClinVar may place an indel in a repeat anywhere along the repeat
+_HGVS_C = re.compile(r"(N[MR]_\d+)(?:\.\d+)?(?:\([^)]*\))?:(c\.[^\s(]+)")
+
+
+def _minimal(pos0: int, deleted: str, inserted: str) -> Tuple[int, str, str]:
+    """(0-based position, deleted, inserted) with the shared suffix, then prefix, removed.
+
+    Suffix first, so an indel in a repeat ends up at its leftmost position. ClinVar's
+    canonical SPDI spells such an indel out over the whole repeat (e.g. CC>C); the
+    normalised input is left-aligned, so both meet in the same minimal form.
+    """
+    while deleted and inserted and deleted[-1] == inserted[-1]:
+        deleted, inserted = deleted[:-1], inserted[:-1]
+    i = 0
+    while i < min(len(deleted), len(inserted)) and deleted[i] == inserted[i]:
+        i += 1
+    return pos0 + i, deleted[i:], inserted[i:]
 
 
 def _to_spdi(pos: int, ref: str, alt: str) -> tuple:
-    """VCF-style allele to (0-based position, deleted, inserted), trimmed."""
-    i = 0
-    while i < min(len(ref), len(alt)) and ref[i] == alt[i]:
-        i += 1
-    return pos - 1 + i, ref[i:], alt[i:]
+    """VCF-style allele to minimal (0-based position, deleted, inserted)."""
+    return _minimal(pos - 1, ref, alt)
+
+
+def _protein(title: str) -> Optional[Tuple[str, int, str]]:
+    """("T", 1667, "I") from a ClinVar title ending in "(p.Thr1667Ile)"; None if not a missense."""
+    m = re.search(r"\(p\.([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2})\)", title or "")
+    if not m or m.group(1) not in THREE or m.group(3) not in THREE or m.group(1) == m.group(3):
+        return None
+    return THREE[m.group(1)], int(m.group(2)), THREE[m.group(3)]
+
+
+def _missense(annotations: Dict[str, Any]) -> Optional[Tuple[str, int, str]]:
+    if "missense_variant" not in (annotations.get("consequence") or []):
+        return None
+    try:
+        return parse_change(annotations)
+    except Exception:
+        return None
+
+
+def _hgvs_c(text: str) -> Optional[Tuple[str, str]]:
+    """("NM_007294", "c.5560del") from "NM_007294.4(BRCA1):c.5560del (p.Glu1854fs)"; version ignored."""
+    m = _HGVS_C.search(text or "")
+    return (m.group(1), m.group(2)) if m else None
 
 
 def _classification(doc: Dict[str, Any]) -> Dict[str, Optional[str]]:
@@ -25,9 +67,16 @@ def _classification(doc: Dict[str, Any]) -> Dict[str, Optional[str]]:
     }
 
 
+def _plp(record: Dict[str, Any]) -> bool:
+    cls = (record.get("classification") or "").lower()
+    return "pathogenic" in cls and "conflicting" not in cls and "benign" not in cls
+
+
 def review_stars(status: str) -> int:
     """ClinVar review status as gold stars (0-4)."""
     status = (status or "").lower()
+    if "no assertion" in status or "no classification" in status:
+        return 0  # "no assertion criteria provided" also contains "criteria provided"
     if "practice guideline" in status:
         return 4
     if "expert panel" in status:
@@ -67,18 +116,29 @@ class ClinVar(Skill):
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         v = ctx.variant
-        term = f"{v.chrom}[chr] AND {v.pos}[chrpos38]" if v.build == "GRCh38" else f"{v.chrom}[chr] AND {v.pos}[chrpos37]"
-        ids = await self._search(http, term)
-        if not ids and ctx.annotations.get("rsids"):
-            ids = await self._search(http, " OR ".join(ctx.annotations["rsids"][:3]))
+        snv = len(v.ref) == len(v.alt) == 1
+        flank = FLANK_SNV if snv else FLANK_INDEL
+        field = "chrpos38" if v.build == "GRCh38" else "chrpos37"
+        start, end = max(1, v.pos - flank), v.pos + len(v.ref) + flank
+        ids = await self._search(http, f"{v.chrom}[chr] AND {start}:{end}[{field}]", 100)
+        # The variant's own names: HGVS as typed or from VEP (RefSeq), and dbSNP ids.
+        names = {n for n in (_hgvs_c(v.input), _hgvs_c(ctx.annotations.get("hgvsc") or "")) if n}
+        for acc, c in names:
+            ids += await self._search(http, f'"{acc}"[All Fields] AND "{c}"[All Fields]', 20)
+        if ctx.annotations.get("rsids"):
+            ids += await self._search(http, " OR ".join(ctx.annotations["rsids"][:3]), 20)
+        ids = list(dict.fromkeys(ids))
         if not ids:
             return self.ok(self.evidence("Not in ClinVar.", {"found": False}))
 
-        summary = (await eutil(http, "esummary", db="clinvar", id=",".join(ids[:20]), retmode="json")).json()
+        summary = (await eutil(http, "esummary", db="clinvar", id=",".join(ids[:150]), retmode="json")).json()
         result = summary.get("result", {})
         target = _to_spdi(v.pos, v.ref, v.alt)
+        span: Set[int] = set(range(target[0], target[0] + max(1, len(target[1]))))
         exact: List[Dict[str, Any]] = []
         nearby: List[Dict[str, Any]] = []
+        codon: List[Dict[str, Any]] = []  # other variants changing the same residue (PS1/PM5)
+        missense = _missense(ctx.annotations) if snv else None
         for uid in result.get("uids", []):
             doc = result.get(uid, {})
             record = {
@@ -93,8 +153,13 @@ class ClinVar(Skill):
             for spdi in spdis:
                 parts = spdi.split(":")
                 if len(parts) == 4 and parts[1].isdigit():
-                    parsed.append((int(parts[1]), parts[2], parts[3]))
-            (exact if target in parsed else nearby).append(record)
+                    parsed.append(_minimal(int(parts[1]), parts[2], parts[3]))
+            if target in parsed or (names and _hgvs_c(doc.get("title") or "") in names):
+                exact.append(record)
+            elif any(p[0] in span for p in parsed):
+                nearby.append(record)
+            elif missense and _protein(record["title"]) and _protein(record["title"])[1] == missense[1]:
+                codon.append(record)
 
         evidence = []
         for r in exact:
@@ -109,10 +174,18 @@ class ClinVar(Skill):
             evidence.append(self.evidence(
                 f"Other ClinVar variants at this position: {listed}",
                 {"match": "position", "records": nearby[:10]}))
+        if codon:
+            plp = [r for r in codon if _plp(r)]
+            same = [r for r in plp if _protein(r["title"]) == missense]
+            other = [r for r in plp if _protein(r["title"]) != missense]
+            listed = "; ".join(f"{r['title']}: {r['classification']}" for r in codon[:5])
+            evidence.append(self.evidence(
+                f"Other ClinVar variants changing residue {missense[1]}: {listed}",
+                {"match": "residue", "records": codon[:10], "same_change_plp": same, "other_change_plp": other}))
         if not exact:
             evidence.insert(0, self.evidence("This exact variant is not in ClinVar.", {"found": False}))
         return self.ok(*evidence)
 
-    async def _search(self, http: httpx.AsyncClient, term: str) -> List[str]:
-        data = (await eutil(http, "esearch", db="clinvar", term=term, retmax=20, retmode="json")).json()
+    async def _search(self, http: httpx.AsyncClient, term: str, retmax: int = 20) -> List[str]:
+        data = (await eutil(http, "esearch", db="clinvar", term=term, retmax=retmax, retmode="json")).json()
         return data.get("esearchresult", {}).get("idlist", [])

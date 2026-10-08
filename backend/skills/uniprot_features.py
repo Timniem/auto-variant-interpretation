@@ -168,7 +168,7 @@ class UniprotFeatures(Skill):
             legend += [[c, t] for t, c in SITE_COLOURS.items() if any(f["type"] == t for f in sites)]
             views.append(View(kind="html", title="AlphaFold model, domains and sites",
                               caption="Domains coloured, other residues light grey, UniProt sites as sticks; "
-                                      f"{label} in magenta. Zoomed to 20 Å around the residue.",
+                                      f"{label} in light grey. Zoomed to 20 Å around the residue.",
                               data={"html": view_html(view), "height": 420, "legend": legend + [[HIGHLIGHT, "variant"]]}))
 
         in_regions = [f["description"] or f["type"] for f in here if f["type"] in REGION_TYPES]

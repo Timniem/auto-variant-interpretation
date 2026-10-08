@@ -7,7 +7,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 import settings
-from services.acmg_rules import apply_rules
+from services.acmg_rules import FRAMEWORKS, RULES, apply_rules
 from services.acmg_scorer import classify
 from skills import CaseContext
 from skills import registry
@@ -111,12 +111,15 @@ async def run_chain(chain: ChainSpec, ctx: CaseContext, emit: Emit) -> Dict[str,
 
     # ACMG criteria come from fixed rules over the tool results and the facts read from the papers.
     literature = _literature(review, case)
-    acmg = apply_rules(ctx, case.results, literature)
-    await emit("acmg_rules", {"acmg": acmg})
+    # Scored with every rule set, so the sidebar can switch between them without re-running the job.
+    by_framework = {fw: apply_rules(ctx, case.results, literature, fw) for fw in FRAMEWORKS}
     benign_papers = [p["pmid"] for p in literature if p["stance"] == "benign"]
-    if benign_papers:
-        acmg["notes"].append("Literature reports benign evidence for this variant (" + ", ".join(f"PMID {p}" for p in benign_papers)
-                             + "); review it before relying on the class.")
+    for scored in by_framework.values():
+        if benign_papers:
+            scored["notes"].append("Literature reports benign evidence for this variant (" + ", ".join(f"PMID {p}" for p in benign_papers)
+                                   + "); review it before relying on the class.")
+    acmg = by_framework[RULES["framework"]]
+    await emit("acmg_rules", {"acmg": acmg, "acmg_by_framework": by_framework})
     return {
         "variant": {**ctx.variant.model_dump(), "variant_id": ctx.variant.variant_id, "build_variant_id": ctx.variant.build_variant_id},
         "annotations": ctx.annotations,
@@ -126,6 +129,7 @@ async def run_chain(chain: ChainSpec, ctx: CaseContext, emit: Emit) -> Dict[str,
         "literature_summary": review["summary"] if review and isinstance(review.get("summary"), str) else None,
         "literature": literature,
         "acmg": acmg,
+        "acmg_by_framework": by_framework,
         "report": report,
         "outputs": case.outputs,
         "errors": errors,

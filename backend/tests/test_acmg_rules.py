@@ -147,3 +147,46 @@ class LiteratureRulesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClinVarRulesTests(unittest.TestCase):
+    def clinvar(self, exact=None, same=(), other=()):
+        evidence = [{"match": "exact", **exact} if exact else {"found": False}]
+        if same or other:
+            evidence.append({"match": "residue", "same_change_plp": list(same), "other_change_plp": list(other)})
+        return SkillResult(skill="clinvar", ok=True, evidence=[Evidence(source="clinvar", summary="", data=d) for d in evidence])
+
+    def test_ps1_and_pm5_from_the_same_residue(self):
+        p2 = {"title": "c.4999A>T (p.Thr1667Ile)", "classification": "Pathogenic", "review_status": "criteria provided, multiple submitters"}
+        lp1 = {"title": "c.5000C>G (p.Thr1667Ser)", "classification": "Likely pathogenic", "review_status": "criteria provided, single submitter"}
+        out = apply_rules(ctx(["missense_variant"]), [self.clinvar(same=[p2], other=[lp1])])
+        self.assertEqual(codes(out), {"PS1": "strong"})  # PS1 wins; PM5 not added on top
+        out = apply_rules(ctx(["missense_variant"]), [self.clinvar(other=[lp1])])
+        self.assertEqual(codes(out), {"PM5": "supporting"})  # likely pathogenic, one submitter: one step lower
+        out = apply_rules(ctx(["missense_variant"]), [self.clinvar(same=[p2]), result("ensembl_vep", {}, [score("SpliceAI", 0.5)])])
+        self.assertNotIn("PS1", codes(out))  # predicted splice effect (Walker 2023)
+        no_stars = {**p2, "review_status": "no assertion criteria provided"}
+        self.assertEqual(codes(apply_rules(ctx(["missense_variant"]), [self.clinvar(same=[no_stars])])), {})
+
+    def test_reviewed_clinvar_call_is_shown_not_counted(self):
+        call = {"classification": "Pathogenic", "review_status": "reviewed by expert panel", "accession": "VCV1", "id": "1"}
+        out = apply_rules(ctx(["frameshift_variant"]), [self.clinvar(exact=call), result("gnomad", {"found": False})])
+        self.assertEqual(codes(out), {"PM2": "supporting"})  # no PP5
+        self.assertEqual((out["clinvar"]["stars"], out["clinvar"]["agreement"]), (3, "differs"))
+        self.assertIn("ClinVar (3 stars)", out["notes"][0])
+        single = {**call, "review_status": "criteria provided, single submitter"}
+        out = apply_rules(ctx(["frameshift_variant"]), [self.clinvar(exact=single)])
+        self.assertIsNone(out["clinvar"]["agreement"])  # one submitter: shown, not judged
+
+
+class FrameworkTests(unittest.TestCase):
+    def test_three_rule_sets(self):
+        results = [result("gnomad", {"found": False}),
+                   result("pvs1_helper", {"applies": True, "strength": "strong", "lof_mechanism": True, "consequence": "splice_donor_variant"})]
+        got = {fw: apply_rules(ctx(["splice_donor_variant"]), results, framework=fw) for fw in ("clingen", "clingen_table5", "acmg2015")}
+        self.assertEqual({fw: (codes(o)["PM2"], o["classification"]) for fw, o in got.items()}, {
+            "clingen": ("supporting", "Uncertain significance"),  # 4 + 1 = 5 points
+            "clingen_table5": ("supporting", "Uncertain significance"),  # 1 strong + 1 supporting is not a Table 5 class
+            "acmg2015": ("moderate", "Likely pathogenic"),
+        })
+        self.assertEqual(got["acmg2015"]["framework"], "acmg2015")

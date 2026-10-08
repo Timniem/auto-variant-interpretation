@@ -23,12 +23,15 @@ source, the guideline it follows, and a note where it departs from it; the
 Score tab shows all three. Each line of evidence counts once: all predictors
 together give one PP3 or BP4, MaveDB and the papers together one PS3 or BS3.
 
-`RULES["framework"]` picks the rule set. `clingen` (default) follows the
-ClinGen SVI refinements and classifies with the Bayesian points scale
-(Tavtigian 2020: supporting 1, moderate 2, strong 4, very strong 8; ≥ 10 P,
-6-9 LP, 0-5 VUS, -1 to -6 LB, ≤ -7 B), as GeneBe does. `acmg2015` uses the
-original Richards 2015 strengths and Table 5 combining rules. The result shows
-the points and the Table 5 class side by side.
+Every job is scored with three rule sets, picked in the sidebar ("ACMG rule
+set"; `RULES["framework"]` is the default):
+
+- `clingen` (default): ClinGen SVI refinements, classified with the Bayesian
+  points scale (Tavtigian 2020: supporting 1, moderate 2, strong 4, very strong
+  8; ≥ 10 P, 6-9 LP, 0-5 VUS, -1 to -6 LB, ≤ -7 B), as GeneBe does.
+- `clingen_table5`: the same ClinGen SVI criteria, classified with the ACMG
+  2015 combining rules (Table 5).
+- `acmg2015`: the original Richards 2015 strengths and Table 5 combining rules.
 
 | Criterion | Rule | Guideline |
 |---|---|---|
@@ -40,12 +43,17 @@ the points and the Table 5 class side by side.
 | PS4 | two or more unrelated affected patients across the papers, de novo probands excluded, if PM2 is met: moderate | ACMG 2015 note 2 |
 | PS2 / PM6 | reported de novo, parentage confirmed / assumed; `clingen`: 1 point per confirmed, 0.5 per assumed (0.5 supporting, 1 moderate, 2 strong, 4 very strong) | ACMG 2015, ClinGen SVI de novo |
 | PP1 | informative segregating meioses: 3 supporting, 5 moderate, 7 strong | ACMG 2015, Jarvik & Browning 2016 |
+| PS1 / PM5, one | ClinVar records (1+ star) changing the same residue: same amino-acid change, different nucleotide (PS1 strong) or another missense (PM5 moderate); one step lower unless the record is Pathogenic with 2+ stars; not when SpliceAI predicts a splice effect | ACMG 2015, Walker 2023 |
 | PM4 | in-frame insertion or deletion, or stop loss (repeat regions not checked) | ACMG 2015 |
 | PP2 | missense in a gene with gnomAD missense Z ≥ 3.09 (whether missense is a common mechanism is not checked, flagged) | ACMG 2015 |
 
-Criteria that need case data or curation (PS1/PM5, PM3/BP2, BS4, PP4, BS2,
-PM1, BP3, BP5, BP7) are listed as not evaluated. PP5 and BP6 (reputable
-source) are not used (retired by ClinGen SVI, Biesecker 2018). Literature
+ClinVar's own classification of the variant is shown under ours and is not
+counted (ClinGen SVI retired PP5/BP6, Biesecker 2018). When a reviewed ClinVar
+call (2+ stars, no conflicts) points another way, the result says so and asks
+to review the submissions.
+
+Criteria that need case data or curation (PM3/BP2, BS4, PP4, BS2,
+PM1, BP3, BP5, BP7) are listed as not evaluated. Literature
 counts come from abstracts read by a model and may count the same patient
 twice; the result says to check the papers.
 

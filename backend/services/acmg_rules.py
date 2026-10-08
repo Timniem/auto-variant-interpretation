@@ -24,12 +24,12 @@ References:
 from typing import Any, Dict, Iterable, List, Optional
 
 from skills import CaseContext, SkillResult
+from skills.clinvar import review_stars
 
 from .acmg_scorer import classify, classify_points, points
 
 RULES: Dict[str, Any] = {
-    # "clingen": ClinGen SVI refinements and the Bayesian points scale (as GeneBe and most labs now use);
-    # "acmg2015": the original Richards 2015 strengths and Table 5 combining rules.
+    # Default rule set, a key of FRAMEWORKS below; the sidebar can switch to another per view.
     "framework": "clingen",
     # Population (gnomAD v4; the grpmax filtering allele frequency, FAF95, when there is one)
     "BA1_af": 0.05,
@@ -60,8 +60,15 @@ RULES: Dict[str, Any] = {
     "PP1_meioses": [(7, "strong"), (5, "moderate"), (3, "supporting")],
 }
 
+# The rule sets a user can pick in the sidebar; every job is scored with all of them.
+#   clingen         ClinGen SVI criteria, classified with the Bayesian points (Tavtigian 2018, 2020)
+#   clingen_table5  ClinGen SVI criteria, classified with the ACMG 2015 combining rules (Table 5)
+#   acmg2015        Richards 2015 strengths and combining rules
+FRAMEWORKS = {"clingen": "ClinGen SVI with Bayesian points", "clingen_table5": "ClinGen SVI with ACMG 2015 combining rules",
+              "acmg2015": "ACMG/AMP 2015 (Richards)"}
+
 STRENGTH_ORDER = ["supporting", "moderate", "strong", "very_strong"]
-NOT_EVALUATED = ("PS1/PM5 (same or other change at this residue), PM3/BP2 (in trans / in cis), BS4 (non-segregation), "
+NOT_EVALUATED = ("PM3/BP2 (in trans / in cis), BS4 (non-segregation), "
                  "PP4 (phenotype), BS2 (healthy carriers), PM1 (hot spot), BP3 (repeat), BP5, BP7")
 
 MISSENSE = {"missense_variant"}
@@ -77,6 +84,7 @@ CATEGORIES = [
     ("Computational (counted once)", PREDICTORS, ["PP3", "BP4"]),
     ("Functional", ["MaveDB", "PubMed"], ["PS3", "BS3"]),
     ("Patients and families", ["PubMed"], ["PS4", "PS2", "PM6", "PP1"]),
+    ("Same residue", ["ClinVar"], ["PS1", "PM5"]),
     ("Protein and gene", ["Ensembl VEP", "gnomAD constraint", "ClinGen dosage"], ["PM4", "PP2"]),
 ]
 
@@ -109,12 +117,48 @@ def _band(value: float, bands: List, above: bool) -> Optional[str]:
     return None
 
 
+def _evidence(results: Iterable[SkillResult], skill: str) -> List[Dict[str, Any]]:
+    for r in results:
+        if r.skill == skill and r.ok:
+            return [e.data or {} for e in r.evidence]
+    return []
+
+
+def _clinvar_label(r: Dict[str, Any]) -> str:
+    stars = review_stars(r.get("review_status"))
+    return f"{r.get('title')}, {r.get('classification')} ({'★' * stars or 'no stars'})"
+
+
+def _direction(cls: str) -> Optional[str]:
+    c = (cls or "").lower()
+    if "conflicting" in c or not c:
+        return None
+    if "pathogenic" in c and "benign" not in c:
+        return "pathogenic"
+    if "benign" in c and "pathogenic" not in c:
+        return "benign"
+    return "uncertain" if "uncertain" in c else None
+
+
+def _agreement(ours: str, clinvar: Dict[str, Any]) -> Optional[str]:
+    """same / same_direction / differs, judged only for reviewed (2+ stars), non-conflicting ClinVar calls."""
+    theirs = _direction(clinvar.get("classification"))
+    if clinvar.get("stars", 0) < 2 or theirs is None:
+        return None
+    if (ours or "").lower() == (clinvar.get("classification") or "").lower():
+        return "same"
+    return "same_direction" if _direction(ours) == theirs else "differs"
+
+
 def _pmids(papers: List[Dict[str, Any]]) -> str:
     return ", ".join(f"PMID {p['pmid']}" for p in papers)
 
 
-def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """`literature`: the model's per-paper facts (see agents/outputs.py LiteratureOpinion), about this variant only."""
+def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Optional[List[Dict[str, Any]]] = None,
+                framework: Optional[str] = None) -> Dict[str, Any]:
+    """`literature`: the model's per-paper facts (see agents/outputs.py LiteratureOpinion), about this variant only.
+    `framework`: a key of FRAMEWORKS; RULES["framework"] when not given."""
+    framework = framework if framework in FRAMEWORKS else RULES["framework"]
     ann = ctx.annotations
     consequence = set(ann.get("consequence") or [])
     gene = ann.get("gene_context") or {}
@@ -129,7 +173,7 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
 
     # Population
     pop = _data(results, "gnomad")
-    clingen = RULES["framework"] == "clingen"
+    clingen = framework in ("clingen", "clingen_table5")
     pm2_strength, pm2_ref = ("supporting", "ACMG 2015 PM2; SVI PM2 2020") if clingen else ("moderate", "ACMG 2015 PM2")
     x_linked = "XL" in moi
     if pop:
@@ -215,6 +259,27 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         add("BP4", "supporting", f"SpliceAI {splice:.2f} predicts no splicing effect." + once, "SpliceAI",
             "ACMG 2015 BP4; Walker 2023")
 
+    # Same residue in ClinVar: PS1 (same amino-acid change) or PM5 (another missense), one of them.
+    # Only ClinVar records with criteria (1+ star); "established" pathogenic (P, 2+ stars) gives the full
+    # strength, likely pathogenic or a single submitter one step lower (as ClinGen expert panels do).
+    # Walker 2023: not when a splice effect is predicted, since the protein change may not be the mechanism.
+    clinvar = _evidence(results, "clinvar")
+    residue = next((d for d in clinvar if d.get("match") == "residue"), {})
+    same = [x for x in residue.get("same_change_plp") or [] if review_stars(x.get("review_status")) >= 1]
+    other = [x for x in residue.get("other_change_plp") or [] if review_stars(x.get("review_status")) >= 1]
+    if (same or other) and splice is not None and splice >= RULES["SpliceAI_PP3"]:
+        notes.append("PS1/PM5 not applied: SpliceAI predicts a splicing effect, so the protein change may not be the mechanism.")
+    elif same or other:
+        code, records = ("PS1", same) if same else ("PM5", other)
+        full = "strong" if code == "PS1" else "moderate"
+        established = [x for x in records if (x.get("classification") or "").lower() == "pathogenic"
+                       and review_stars(x.get("review_status")) >= 2]
+        strength = full if established else _weaker(full)
+        add(code, strength, ("Same amino-acid change, different nucleotide, is " if code == "PS1" else
+                             "Another missense at this residue is ") + "; ".join(_clinvar_label(x) for x in records[:3]) + "."
+            + ("" if established else " Not an established pathogenic call (P with 2+ stars), so one step lower."),
+            "ClinVar", f"ACMG 2015 {code}" + ("" if code == "PS1" else " (check it is at least as damaging, e.g. Grantham)"))
+
     # Protein length change
     if consequence & INFRAME and not pvs1:
         add("PM4", "moderate", f"{', '.join(sorted(consequence & INFRAME)).replace('_', ' ')} changes the protein length "
@@ -287,8 +352,24 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     if papers:
         notes.append("Literature counts come from the model reading the abstracts; check the papers before relying on them.")
 
+    # ClinVar's own classification of this variant is shown next to ours, not counted: ClinGen SVI retired
+    # PP5/BP6 (Biesecker 2018) because the submitters' evidence should be counted itself, not their verdict.
+    exact = next((d for d in clinvar if d.get("match") == "exact"), None)
+    clinvar_call = None
+    if exact:
+        stars = review_stars(exact.get("review_status"))
+        clinvar_call = {"classification": exact.get("classification"), "review_status": exact.get("review_status"),
+                        "stars": stars, "accession": exact.get("accession"), "id": exact.get("id")}
+
     pairs = [(c["code"], c["strength"]) for c in met]
-    classification = classify_points(pairs) if clingen else classify(pairs)
+    classification = classify_points(pairs) if framework == "clingen" else classify(pairs)
+    if clinvar_call:
+        clinvar_call["agreement"] = _agreement(classification, clinvar_call)
+        if clinvar_call["agreement"] == "differs":
+            notes.insert(0, f"ClinVar ({clinvar_call['stars']} stars) classifies this variant as "
+                            f"{clinvar_call['classification']}; these rules give {classification}. The submitters "
+                            "likely had evidence the rules cannot see (case data, functional studies, segregation): "
+                            "review their submissions before reporting.")
     categories = []
     for name, sources, codes in CATEGORIES:
         categories.append({"name": name, "sources": sources, "codes": codes,
@@ -296,9 +377,10 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     return {
         "criteria": met,
         "classification": classification,
-        "framework": RULES["framework"],
+        "framework": framework,
         "points": points(pairs),
         "table5": classify(pairs),
+        "clinvar": clinvar_call,
         "categories": categories,
         "rationale": "Not evaluated (need case data or manual curation): " + NOT_EVALUATED + ".",
         "notes": notes,

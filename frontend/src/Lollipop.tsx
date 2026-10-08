@@ -5,7 +5,7 @@ import { useIsDark } from './theme'
 import type { Lollipop } from './api'
 
 const Plot = createPlotlyComponent(Plotly)
-const MARK = '#d946ef'
+const MARK = '#a1a1aa' // light grey
 const DOMAIN = 0.35 // half-height of the domain bar on the axis
 
 export default function LollipopPlot({ data }: { data: Lollipop }) {

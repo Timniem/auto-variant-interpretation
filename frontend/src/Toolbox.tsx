@@ -1,10 +1,12 @@
 // Toolbox tab: heavier, on-demand analyses of the current variant (skills with toolbox = True).
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, Play } from 'lucide-react'
 import { Button } from './ui/button'
 import { ViewBlock } from './Views'
 import { InfoTip } from './Explain'
 import { TOOL_HELP } from './glossary'
+import { shortSeq } from './utils'
+import { Chevron, CollapseGroup, useCollapsed } from './Collapsible'
 import { api, type NormalizedVariant, type Skill, type SkillResult, type VariantResult } from './api'
 
 // Short names and blurbs for people; a skill's own description is written for the model.
@@ -90,24 +92,17 @@ export function ToolboxView({ jobId, results, pending }: { jobId: string | null;
             onChange={(e) => setVariantId(e.target.value)}
             className="rounded-md border bg-background px-2 py-1 font-mono text-xs"
           >
-            {variants.map((v) => <option key={v.variant_id} value={v.variant_id}>{v.build_variant_id}</option>)}
+            {variants.map((v) => <option key={v.variant_id} value={v.variant_id}>{shortSeq(v.build_variant_id)}</option>)}
           </select>
         </label>
       )}
+      <CollapseGroup label="tools">
       {[...skills].sort((a, b) => Number(!!fit[a.name]) - Number(!!fit[b.name])).map((skill) => {
         const state = runs[`${current.variant_id}|${skill.name}`]
         const misfit = fit[skill.name]
         return (
-          <section key={skill.name} className={`rounded-xl border bg-card p-4 space-y-3 ${misfit ? 'opacity-60' : ''}`}
-            aria-label={title(skill.name)} aria-disabled={misfit ? true : undefined}>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div className="min-w-0 flex-1 space-y-1">
-                <h3 className="font-medium">{title(skill.name)}<InfoTip text={TOOL_HELP[skill.name]} label={`About ${title(skill.name)}`} /></h3>
-                {(TOOLS[skill.name]?.[1] ?? skill.description) && (
-                  <p className="text-xs text-muted-foreground">{TOOLS[skill.name]?.[1] ?? skill.description}</p>
-                )}
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
+          <ToolCard key={skill.name} name={skill.name} misfit={misfit ?? undefined} hasBody={!!(state?.result || state?.error)}
+            description={TOOLS[skill.name]?.[1] ?? skill.description} controls={<>
                 {Object.entries(skill.parameters.properties ?? {}).filter(([, p]) => p.enum).map(([param, p]) => (
                   <select
                     key={param}
@@ -123,9 +118,7 @@ export function ToolboxView({ jobId, results, pending }: { jobId: string | null;
                   {state?.loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
                   {state?.result ? 'Run again' : 'Run'}
                 </Button>
-              </div>
-            </div>
-            {misfit && <p className="text-xs text-muted-foreground">{misfit}.</p>}
+            </>}>
             {state?.error && <p className="text-xs text-destructive">{state.error}</p>}
             {state?.result && !state.result.ok && <p className="text-xs text-destructive">{state.result.error}</p>}
             {state?.result?.ok && state.result.evidence.map((ev, i) => (
@@ -139,9 +132,39 @@ export function ToolboxView({ jobId, results, pending }: { jobId: string | null;
                 )}
               </div>
             ))}
-          </section>
+          </ToolCard>
         )
       })}
+      </CollapseGroup>
     </div>
+  )
+}
+
+// One tool: header with its controls, and the result (or the reason it does not apply) below, which collapses.
+function ToolCard({ name, description, misfit, hasBody, controls, children }: {
+  name: string; description?: string; misfit?: string; hasBody: boolean; controls: ReactNode; children: ReactNode
+}) {
+  const [open, setOpen] = useCollapsed()
+  return (
+    <section className={`rounded-xl border bg-card p-4 space-y-3 ${misfit ? 'opacity-60' : ''}`}
+      aria-label={title(name)} aria-disabled={misfit ? true : undefined}>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1 space-y-1">
+          <h3 className="flex items-center font-medium">
+            <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
+              aria-label={`${open ? 'Collapse' : 'Expand'} ${title(name)}`}
+              className="-ml-1 mr-1 rounded p-0.5 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
+              <Chevron open={open} />
+            </button>
+            {title(name)}<InfoTip text={TOOL_HELP[name]} label={`About ${title(name)}`} />
+            {!open && hasBody && <span className="ml-2 text-xs font-normal text-muted-foreground">result hidden</span>}
+          </h3>
+          {open && description && <p className="text-xs text-muted-foreground">{description}</p>}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">{controls}</div>
+      </div>
+      {open && misfit && <p className="text-xs text-muted-foreground">{misfit}.</p>}
+      {open && children}
+    </section>
   )
 }

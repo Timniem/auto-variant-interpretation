@@ -1,9 +1,11 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Markdown } from './Markdown'
+import { shortSeq } from './utils'
+import { CollapseGroup, CollapsibleSection } from './Collapsible'
 import { Dots } from './Dots'
 import { InfoTip, Term } from './Explain'
 import { explain } from './glossary'
-import type { AcmgAssessment, Direction, Evidence, JobEvent, LiteratureOpinion, NormalizedVariant, Score, VariantResult } from './api'
+import type { AcmgAssessment, ClinVarCall, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, NormalizedVariant, Score, VariantResult } from './api'
 
 const CLASS_STYLE: Record<string, string> = {
   Pathogenic: 'bg-red-600 text-white',
@@ -19,7 +21,7 @@ const DIRECTION_STYLE: Record<Direction, string> = {
   neutral: 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200',
 }
 
-const STANCE_LABEL: Record<LiteratureOpinion['stance'], [string, Direction]> = {
+const STANCE_LABEL: Record<NonNullable<LiteratureOpinion['stance']>, [string, Direction]> = {
   pathogenic: ['supports pathogenic', 'pathogenic'],
   benign: ['supports benign', 'benign'],
   uncertain: ['uncertain', 'neutral'],
@@ -32,11 +34,37 @@ function Chip({ direction, children }: { direction?: Direction | null; children:
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
+  return <CollapsibleSection title={title}>{children}</CollapsibleSection>
+}
+
+// A variant id or input with long alleles shortened (GGT...ATT); a toggle shows every nucleotide.
+// Copying the shortened text copies the full one.
+function SeqText({ text, className = '' }: { text: string; className?: string }) {
+  const [open, setOpen] = useState(false)
+  const short = shortSeq(text)
+  if (short === text) return <span className={className}>{text}</span>
   return (
-    <div className="space-y-2">
-      <h4 className="text-sm font-medium">{title}</h4>
-      {children}
-    </div>
+    <>
+      <span
+        className={`break-all ${className}`}
+        title={open ? undefined : text}
+        onCopy={(e) => {
+          if (open) return
+          e.clipboardData.setData('text/plain', text)
+          e.preventDefault()
+        }}
+      >
+        {open ? text : short}
+      </span>{' '}
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        className="whitespace-nowrap font-sans text-xs font-normal text-muted-foreground underline underline-offset-2 hover:text-foreground"
+      >
+        {open ? 'Show less' : 'Show all nucleotides'}
+      </button>
+    </>
   )
 }
 
@@ -44,14 +72,16 @@ function VariantHeader({ v, gene, hgvsc, hgvsp }: { v: NormalizedVariant; gene?:
   const short = (x?: string) => x?.split(':').pop()
   return (
     <div className="space-y-1">
-      <div className="font-mono text-base font-semibold break-all">{v.build_variant_id}</div>
+      <div className="font-mono text-base font-semibold break-all">
+        <SeqText text={v.build_variant_id} />
+      </div>
       {(gene || hgvsc) && (
         <div className="text-sm">
           <span className="font-medium italic">{gene}</span> {short(hgvsc)} {short(hgvsp)}
         </div>
       )}
       <div className="text-xs text-muted-foreground">
-        from <span className="font-mono">{v.input}</span>
+        from <SeqText text={v.input} className="font-mono" />
         {v.lifted_from && <> · lifted from {v.lifted_from}</>}
         {!v.left_aligned && <> · not left-aligned (no reference available)</>}
       </div>
@@ -59,7 +89,7 @@ function VariantHeader({ v, gene, hgvsc, hgvsp }: { v: NormalizedVariant; gene?:
         <div className="text-xs text-destructive">REF does not match the reference genome; check the build.</div>
       )}
       {v.warnings.map((w) => (
-        <div key={w} className="text-xs text-muted-foreground">⚠ {w}</div>
+        <div key={w} className="text-xs text-muted-foreground break-words" title={w !== shortSeq(w) ? w : undefined}>⚠ {shortSeq(w)}</div>
       ))}
     </div>
   )
@@ -70,12 +100,33 @@ function ResultHeader({ r }: { r: VariantResult }) {
     <div className="flex flex-wrap items-start justify-between gap-3">
       <VariantHeader v={r.variant} gene={r.annotations.gene} hgvsc={r.annotations.hgvsc} hgvsp={r.annotations.hgvsp} />
       {r.acmg && (
-        <span className={`rounded-full px-3 py-1 text-sm font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>
-          {r.acmg.classification}
-          <InfoTip inherit text={explain(r.acmg.classification)} label={`About ${r.acmg.classification}`} />
-        </span>
+        <div className="flex flex-col items-end gap-1">
+          <span className={`rounded-full px-3 py-1 text-sm font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>
+            {r.acmg.classification}
+            <InfoTip inherit text={explain(r.acmg.classification)} label={`About ${r.acmg.classification}`} />
+          </span>
+          {r.acmg.clinvar && <ClinVarLine c={r.acmg.clinvar} />}
+        </div>
       )}
     </div>
+  )
+}
+
+// ClinVar's classification of this exact variant, under ours. Not counted as evidence (ClinGen SVI
+// retired PP5/BP6); amber when a reviewed ClinVar call (2+ stars, no conflicts) points another way.
+function ClinVarLine({ c }: { c: ClinVarCall }) {
+  const differs = c.agreement === 'differs'
+  return (
+    <a
+      href={`https://www.ncbi.nlm.nih.gov/clinvar/variation/${c.id}/`}
+      target="_blank"
+      rel="noreferrer"
+      className={`text-xs underline-offset-2 hover:underline ${differs ? 'rounded bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'text-muted-foreground'}`}
+      title={c.review_status ?? undefined}
+    >
+      ClinVar: {c.classification} <span aria-label={`${c.stars} stars`}>{'★'.repeat(c.stars) || 'no stars'}</span>
+      {differs && ' · differs, review the submissions'}
+    </a>
   )
 }
 
@@ -157,9 +208,10 @@ const STRENGTH_LABEL: Record<string, string> = {
   supporting: 'supporting', moderate: 'moderate', strong: 'strong', very_strong: 'very strong', stand_alone: 'stand-alone',
 }
 // Point ranges per class (Tavtigian 2020), drawn left (benign) to right (pathogenic).
-// The scale is symmetric so 0 (no evidence either way) sits in the centre of the bar.
-const SCALE_MIN = -12
-const SCALE_MAX = 12
+// The scale is centred on the middle of the VUS band (+2.5), so uncertain sits mid-bar;
+// 0 (no evidence either way) is marked at the band's left edge.
+const SCALE_MIN = -10
+const SCALE_MAX = 15
 const ZONES: [string, number, number, string][] = [
   ['B', SCALE_MIN, -6.5, 'bg-emerald-700/70'],
   ['LB', -6.5, -0.5, 'bg-emerald-500/60'],
@@ -220,9 +272,9 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
             text={'Each applied ACMG criterion counts as points by strength (supporting 1, moderate 2, strong 4, very strong 8; ' +
               'benign criteria count negative), following the ClinGen Bayesian points scale (Tavtigian et al. 2020): ' +
               '10 or more pathogenic, 6 to 9 likely pathogenic, 0 to 5 uncertain, -1 to -6 likely benign, -7 or less benign. ' +
-              (r.acmg?.framework === 'acmg2015'
-                ? 'The class badge uses the ACMG/AMP 2015 combining rules (Table 5), which usually agree. '
-                : 'The class badge follows these points. ') +
+              (r.acmg?.framework === 'clingen'
+                ? 'The class badge follows these points. '
+                : 'The class badge uses the ACMG/AMP 2015 combining rules (Table 5), which usually agree. ') +
               'Below, the evidence by category: each ' +
               'category gives at most one criterion however many tools feed it (ACMG 2015: computational evidence is used only once).'}
           />
@@ -242,14 +294,14 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
               {ZONES.map(([label, lo, hi, color]) => (
                 <div key={label} className={`absolute inset-y-0 ${color}`} style={{ left: `${pct(lo)}%`, width: `${pct(hi) - pct(lo)}%` }} />
               ))}
-              <div className="absolute inset-y-0 left-1/2 w-px bg-foreground/40" />
+              <div className="absolute inset-y-0 w-px bg-foreground/40" style={{ left: `${pct(0)}%` }} />
             </div>
             <div className="relative h-3">
               <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card" style={{ left: `${pct(total)}%` }} />
               {ZONES.map(([label, lo, hi]) => (
                 <span key={label} className="absolute -translate-x-1/2 text-[10px] text-muted-foreground" style={{ left: `${(pct(lo) + pct(hi)) / 2}%` }}>{label}</span>
               ))}
-              <span className="absolute left-1/2 -translate-x-1/2 text-[10px] text-muted-foreground">0</span>
+              <span className="absolute -translate-x-1/2 text-[10px] text-muted-foreground" style={{ left: `${pct(0)}%` }}>0</span>
             </div>
           </div>
           <div className="grid gap-x-3 gap-y-1.5 text-sm sm:grid-cols-[9rem_1fr]">
@@ -356,9 +408,9 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
     <div className="space-y-2">
       <p className="text-xs text-muted-foreground">
         Applied by fixed rules from the tool results and the facts read from the papers; the class ({r.acmg.classification})
-        follows from them with {r.acmg.framework === 'acmg2015'
-          ? 'the ACMG/AMP 2015 combining rules'
-          : `the ClinGen points scale (${r.acmg.points ?? 0} points; the ACMG 2015 combining rules give ${r.acmg.table5 ?? 'the same'})`}.
+        follows from them with {r.acmg.framework === 'clingen'
+          ? `the ClinGen points scale (${r.acmg.points ?? 0} points; the ACMG 2015 combining rules give ${r.acmg.table5 ?? 'the same'})`
+          : `the ACMG/AMP 2015 combining rules${r.acmg.framework === 'clingen_table5' ? ' over the ClinGen SVI criteria' : ''}`}.
         Each criterion names its source and guideline.
       </p>
       <ul className="space-y-1 text-sm">
@@ -391,10 +443,14 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
 // Score tab: the verdict and everything behind it. The class, every tool's raw
 // score against its threshold, what the papers say, what the model concluded,
 // the report, and (collapsed) every step the job took.
-export function ScoreView({ results, pending, events }: { results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[] }) {
+export function ScoreView({ results, pending, events, ruleSet }: {
+  results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[]; ruleSet: RuleSet
+}) {
+  // Show the assessment for the rule set picked in the sidebar (older saved jobs only have the default one).
+  const shown = results.map((r) => ({ ...r, acmg: r.acmg_by_framework?.[ruleSet] ?? r.acmg }))
   return (
     <div className="space-y-4">
-      {results.map((r) => (
+      {shown.length > 0 && <CollapseGroup label="score sections">{shown.map((r) => (
         <section key={r.variant.build_variant_id} className="rounded-xl border bg-card p-4 space-y-5">
           <ResultHeader r={r} />
           <EvidenceSummary r={r} />
@@ -420,7 +476,7 @@ export function ScoreView({ results, pending, events }: { results: VariantResult
             <p key={e} className="text-xs text-destructive">{e}</p>
           ))}
         </section>
-      ))}
+      ))}</CollapseGroup>}
       <Pending results={results} pending={pending} />
       {events.length > 0 && (
         <details className="rounded-xl border p-4" open={!results.length}>
@@ -440,11 +496,11 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
     case 'vcf_parsed':
       return { title: `VCF read: ${e.records as number} records, ${e.build as string}` }
     case 'normalized':
-      return { title: `Normalized → ${(e.variants as NormalizedVariant[]).map((v) => v.build_variant_id).join(', ')}` }
+      return { title: `Normalized → ${(e.variants as NormalizedVariant[]).map((v) => shortSeq(v.build_variant_id)).join(', ')}` }
     case 'normalization_error':
       return { title: `Could not normalize ${e.input as string}`, detail: e.error as string, tone: 'error' }
     case 'variant_started':
-      return { title: `Interpreting ${e.variant_id} (${(e.index as number) + 1}/${e.total as number})` }
+      return { title: `Interpreting ${shortSeq(e.variant_id as string)} (${(e.index as number) + 1}/${e.total as number})` }
     case 'agent_started':
       return { title: `Agent ${agent} started`, detail: `${e.model as string} · tools: ${(e.tools as string[]).join(', ') || 'none'}` }
     case 'agent_note':
@@ -470,7 +526,7 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
     case 'notice':
       return { title: e.message as string, tone: 'muted' }
     case 'variant_result':
-      return { title: `Done with ${e.variant_id}` }
+      return { title: `Done with ${shortSeq(e.variant_id as string)}` }
     case 'job_error':
       return { title: 'Job failed', detail: e.error as string, tone: 'error' }
     case 'job_finished':

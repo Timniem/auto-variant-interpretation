@@ -7,7 +7,7 @@ import { explain } from './glossary'
 
 function Tip({ text, children, label }: { text: string; children: ReactNode; label: string }) {
   const [open, setOpen] = useState(false)
-  const timer = useRef<number>()
+  const timer = useRef<number | undefined>(undefined)
   const hover = (next: boolean) => {
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setOpen(next), next ? 150 : 100)

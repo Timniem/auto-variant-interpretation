@@ -118,7 +118,7 @@ function ChartView({ data }: { data: Extract<View, { kind: 'chart' }>['data'] })
           {data.y_label}
         </text>
         {data.mark_x !== undefined && (
-          <line x1={sx(data.mark_x)} x2={sx(data.mark_x)} y1={T} y2={H - B} stroke="#d946ef" strokeDasharray="4 3" />
+          <line x1={sx(data.mark_x)} x2={sx(data.mark_x)} y1={T} y2={H - B} stroke="#a1a1aa" strokeDasharray="4 3" />
         )}
         {/* Drawn last-first so the first series (usually wildtype) stays visible where they overlap */}
         {data.series.map((s, i) => (
@@ -200,8 +200,8 @@ function ProteinMapView({ data }: { data: ProteinMap }) {
       ))}
       {data.mark !== undefined && (
         <g>
-          <line x1={sx(data.mark)} x2={sx(data.mark)} y1={TOP - 4} y2={H - 16} stroke="#d946ef" strokeWidth={1.5} />
-          <text x={sx(data.mark)} y={TOP - 7} fontSize={10} textAnchor="middle" fill="#d946ef">{data.mark}</text>
+          <line x1={sx(data.mark)} x2={sx(data.mark)} y1={TOP - 4} y2={H - 16} stroke="#a1a1aa" strokeWidth={1.5} />
+          <text x={sx(data.mark)} y={TOP - 7} fontSize={10} textAnchor="middle" fill="#a1a1aa">{data.mark}</text>
         </g>
       )}
     </svg>
@@ -238,11 +238,11 @@ function BarsView({ data }: { data: Bars }) {
         return (
           <g key={item.label}>
             <rect x={x} y={y0} width={slot * 0.7} height={Math.max(1, y1 - y0)} rx={1.5}
-              fill={item.highlight ? '#d946ef' : '#94a3b8'}>
+              fill={item.highlight ? '#a1a1aa' : '#94a3b8'}>
               <title>{`${item.label}: ${item.value}`}</title>
             </rect>
             <text x={x + slot * 0.35} y={H - 8} textAnchor="middle" fontSize={11}
-              fill={item.highlight ? '#d946ef' : 'currentColor'} fontWeight={item.highlight ? 700 : 400}>{item.label}</text>
+              fill={item.highlight ? '#a1a1aa' : 'currentColor'} fontWeight={item.highlight ? 700 : 400}>{item.label}</text>
           </g>
         )
       })}
@@ -292,8 +292,8 @@ function AlignmentView({ data }: { data: Alignment }) {
     const isMutant = !reference && atMark && aa === data.mutant
     return (
       <span key={i}
-        className={`inline-block w-[1.1em] text-center ${atMark ? 'bg-fuchsia-100 dark:bg-fuchsia-950' : ''} ${
-          isMutant ? 'font-bold text-fuchsia-600 underline' : `${AA_CLASS[aa] ?? 'text-muted-foreground'} ${reference || same ? '' : 'font-bold'}`}`}>
+        className={`inline-block w-[1.1em] text-center ${atMark ? 'bg-zinc-200 dark:bg-zinc-700' : ''} ${
+          isMutant ? 'font-bold underline' : `${AA_CLASS[aa] ?? 'text-muted-foreground'} ${reference || same ? '' : 'font-bold'}`}`}>
         {aa}
       </span>
     )
@@ -309,7 +309,7 @@ function AlignmentView({ data }: { data: Alignment }) {
               {[...ref].map((_, i) => {
                 const n = data.start + from + i
                 return (
-                  <span key={i} className={`inline-block w-[1.1em] text-center ${i === col ? 'font-bold text-fuchsia-600' : ''}`}>
+                  <span key={i} className={`inline-block w-[1.1em] text-center ${i === col ? 'font-bold bg-zinc-200 dark:bg-zinc-700' : ''}`}>
                     {i === col ? '▼' : n % 10 === 0 ? '|' : n % 5 === 0 ? '·' : ''}
                   </span>
                 )

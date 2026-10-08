@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react'
 import { Settings as Cog } from 'lucide-react'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from './ui/dialog'
-import { api, type LlmProfile, type Settings, type Skill } from './api'
+import { api, RULE_SETS, type LlmProfile, type RuleSet, type Settings, type Skill } from './api'
+import { InfoTip } from './Explain'
 
 const field = 'w-full rounded-md border bg-background px-2 py-1.5 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring'
 const label = 'block text-xs font-medium text-muted-foreground mb-1'
@@ -15,17 +16,33 @@ const PRESETS: Record<string, Partial<LlmProfile>> = {
 }
 
 // Per-run inputs, kept in the sidebar.
-type CaseProps = { build: string; setBuild: (v: string) => void }
+type CaseProps = { build: string; setBuild: (v: string) => void; ruleSet: RuleSet; setRuleSet: (v: RuleSet) => void }
 
-export function CasePanel({ build, setBuild }: CaseProps) {
+export function CasePanel({ build, setBuild, ruleSet, setRuleSet }: CaseProps) {
   return (
-    <section className="space-y-2 px-3 text-sm">
+    <section className="space-y-3 px-3 text-sm">
       <div>
         <label className={label} htmlFor="build">Input genome build</label>
         <select id="build" className={field} value={build} onChange={(e) => setBuild(e.target.value)}>
           <option value="">Auto (GRCh38 unless stated)</option>
           <option value="GRCh38">GRCh38</option>
           <option value="GRCh37">GRCh37 (lifted to GRCh38)</option>
+        </select>
+      </div>
+      <div>
+        <label className={label} htmlFor="rule-set">
+          ACMG rule set
+          <InfoTip
+            label="About the rule sets"
+            text={'ClinGen SVI, points: the ClinGen refinements (PM2 supporting, PVS1 decision tree, calibrated predictors, ' +
+              'de novo points) classified with the Bayesian points scale (Tavtigian 2020), as GeneBe does. ' +
+              'ClinGen SVI, ACMG 2015 combining: the same criteria, classified with the original combining rules (Table 5). ' +
+              'ACMG/AMP 2015: the original strengths (PM2 moderate) and combining rules (Richards et al. 2015). ' +
+              'Switching applies to all results, also earlier ones.'}
+          />
+        </label>
+        <select id="rule-set" className={field} value={ruleSet} onChange={(e) => setRuleSet(e.target.value as RuleSet)}>
+          {RULE_SETS.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
         </select>
       </div>
     </section>

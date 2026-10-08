@@ -57,7 +57,8 @@ def entry(record: Dict[str, Any]) -> Dict[str, Any]:
         v, ann = r.get("variant") or {}, r.get("annotations") or {}
         variants.append({"variant_id": v.get("variant_id"), "build_variant_id": v.get("build_variant_id"),
                          "gene": ann.get("gene"), "hgvsp": ann.get("hgvsp"), "hgvsc": ann.get("hgvsc"),
-                         "classification": (r.get("acmg") or {}).get("classification")})
+                         "classification": (r.get("acmg") or {}).get("classification"),
+                         "classifications": {fw: a.get("classification") for fw, a in (r.get("acmg_by_framework") or {}).items()}})
     return {"id": record["id"], "kind": record.get("kind"), "input": record.get("input"), "status": record.get("status"),
             "created_at": record.get("created_at"), "variants": variants}
 

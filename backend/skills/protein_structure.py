@@ -33,7 +33,7 @@ ESMFOLD_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
 # AlphaFold DB pLDDT colours (very low, low, confident, very high).
 PLDDT_COLOURS = [(0, "#FF7D45", "very low (< 50)"), (50, "#FFDB13", "low (50-70)"), (70, "#65CBF3", "confident (70-90)"),
                  (90, "#0053D6", "very high (> 90)")]
-HIGHLIGHT = "#d946ef"
+HIGHLIGHT = "#a1a1aa"  # light grey
 FOLD_WINDOW = 50  # residues either side folded by ESMFold
 LOCAL = 5  # residues either side for the local RMSD
 
@@ -197,7 +197,7 @@ class ProteinStructure(Skill):
             plddt = plddt_by_residue(pdb).get(pos)
             data["alphafold"] = {"entry": entry.get("entryId"), "plddt": plddt}
             links.append(f"https://alphafold.ebi.ac.uk/entry/{ctx.annotations['uniprot']}")
-            caption = f"AlphaFold DB {entry.get('entryId', '')}, coloured by pLDDT; {label} in magenta."
+            caption = f"AlphaFold DB {entry.get('entryId', '')}, coloured by pLDDT; {label} in light grey."
             if plddt is not None:
                 caption += f" pLDDT at {pos}: {plddt:.0f} ({confidence(plddt)})."
                 notes.append(f"AlphaFold pLDDT at {pos} is {plddt:.0f} ({confidence(plddt)})")
