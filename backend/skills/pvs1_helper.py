@@ -26,7 +26,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from ._ucsc import cds_from_genome
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
+from ._versions import ensembl_release
 
 ENSEMBL = "https://rest.ensembl.org"
 STOPS = {"TAA", "TAG", "TGA"}
@@ -125,6 +127,8 @@ def truncation_strength(lost_fraction: float) -> str:
 
 class Pvs1Helper(Skill):
     name = "pvs1_helper"
+    source_name = "PVS1 helper"
+    source_version = None
     description = (
         "For nonsense, frameshift, canonical splice-site and start-loss variants: predict nonsense-mediated decay "
         "and how much protein is lost from the transcript structure, check whether loss of function is a disease "
@@ -136,6 +140,9 @@ class Pvs1Helper(Skill):
     needs = ["ensembl_vep"]
     wants = ["gene_context"]
     timeout = 60.0
+
+    async def data_version(self, ctx: CaseContext, http: httpx.AsyncClient) -> Optional[str]:
+        return await ensembl_release(http, ctx.variant.build)
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         ann = ctx.annotations
@@ -150,19 +157,32 @@ class Pvs1Helper(Skill):
         tid = transcript.split(".")[0]
         lookup = await http.get(f"{ENSEMBL}/lookup/id/{tid}", params={"expand": 1}, headers={"Accept": "application/json"})
         lookup.raise_for_status()
-        seq = await http.get(f"{ENSEMBL}/sequence/id/{tid}", params={"type": "cds"}, headers={"Accept": "application/json"})
-        seq.raise_for_status()
-        tx = Transcript(lookup.json(), seq.json().get("seq", ""))
+        info = lookup.json()
+        from_genome = False
+        try:
+            seq = await http.get(f"{ENSEMBL}/sequence/id/{tid}", params={"type": "cds"}, headers={"Accept": "application/json"})
+            seq.raise_for_status()
+            cds = seq.json().get("seq", "")
+        except httpx.HTTPError:
+            # Ensembl's sequence service is often down: build the CDS from the genome (UCSC) and the exons instead.
+            if not info.get("Translation") or not info.get("seq_region_name"):
+                raise
+            cds = await cds_from_genome(http, info["seq_region_name"], info)
+            from_genome = True
+        tx = Transcript(info, cds)
 
         steps: List[List[str]] = []
         gc = ann.get("gene_context") or {}
         mechanism, why = gc.get("lof_mechanism"), gc.get("lof_why") or "gene context unavailable"
+        if from_genome:
+            steps.append(["Coding sequence", "from the genome (UCSC)", "Ensembl's sequence service was unreachable; "
+                          "assembled from the GRCh38 genome and the Ensembl exon coordinates"])
         steps.append(["Loss of function a disease mechanism?", {True: "yes", False: "no", None: "unclear"}[mechanism], why])
 
         term = terms[0]
         outcome = self._assess(ctx, tx, term, steps)
         strength = outcome["strength"]
-        data: Dict[str, Any] = {"applies": True, "consequence": term, "lof_mechanism": mechanism, **outcome,
+        data: Dict[str, Any] = {"applies": True, "consequence": term, "lof_mechanism": mechanism, "lof_source": gc.get("lof_source"), **outcome,
                                 "protein_length": tx.protein_length, "exons": len(tx.exons)}
         label = STRENGTH_LABEL.get(strength or "", "Not applicable")
         if mechanism is False:

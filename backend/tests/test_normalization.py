@@ -105,6 +105,30 @@ class OfflineFallbackTests(unittest.TestCase):
         with self.assertRaises(ReferenceUnavailable):
             normalize("17-100---TT", reference=self.Down())
 
+    def test_ucsc_when_ensembl_sequence_is_down(self):
+        import io
+        import json as _json
+        import urllib.error
+        from normalization.reference import EnsemblReference
+        urls = []
+
+        def urlopen(req, timeout=None):
+            url = req if isinstance(req, str) else req.full_url
+            urls.append(url)
+            if "ensembl" in url:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+            self.assertIn("genome=hg38", url)
+            self.assertIn("chrom=chr17", url)
+            return io.BytesIO(_json.dumps({"dna": "acgt" * 512}).encode())
+
+        ens = EnsemblReference("GRCh38")
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            self.assertEqual(ens.fetch("17", 1, 6), "ACGTAC")  # soft-masked lower case made upper
+            self.assertEqual(ens.fetch("17", 3000, 3001), "TA")  # next block skips Ensembl
+        self.assertEqual(["ensembl" in u for u in urls], [True, False, False])
+        self.assertIn("start=0&end=2048", urls[1])  # UCSC is 0-based, end exclusive
+        self.assertIn("start=2048&end=4096", urls[2])
+
     def test_real_ensembl_errors_are_classified(self):
         import urllib.error
         from normalization.reference import EnsemblReference
@@ -113,7 +137,7 @@ class OfflineFallbackTests(unittest.TestCase):
             for _ in range(3):
                 with self.assertRaises(ReferenceUnavailable):
                     ens.fetch("17", 1, 1)
-        self.assertEqual(call.call_count, 1)  # later lookups fail fast
+        self.assertEqual(call.call_count, 2)  # Ensembl, then UCSC; later lookups fail fast
         ens = EnsemblReference("GRCh38")
         bad = urllib.error.HTTPError("u", 400, "bad region", {}, None)
         with mock.patch("urllib.request.urlopen", side_effect=bad):
@@ -173,6 +197,54 @@ class RemoteResultsAreNormalizedLocally(unittest.TestCase):
         with mock.patch.object(remote, "_get_json", return_value=payload):
             result = normalize("rs1", reference=self.REF)
         self.assertEqual([v.variant_id for v in result], ["1-6-C-A", "1-6-C-G"])
+
+
+class TranscriptHgvsTests(unittest.TestCase):
+    """RB1 c.2490-3C>G (intronic, gene in parentheses): the regression from 9 Oct."""
+
+    # Made-up locus: only the mapping logic is tested, not the real RB1 coordinate.
+    VV = {"NM_000321.3:c.2490-3C>G": {"validation_warnings": [], "primary_assembly_loci": {
+        "grch38": {"vcf": {"chr": "chr13", "pos": "48477003", "ref": "C", "alt": "G"}}}}, "flag": "gene_variant"}
+
+    def setUp(self):
+        patcher = mock.patch.object(remote, "RETRY_DELAYS", (0, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_gene_is_dropped_and_a_brief_outage_is_retried(self):
+        import urllib.error
+        calls = []
+
+        def urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+            import io
+            import json as _json
+            return io.BytesIO(_json.dumps(self.VV).encode())
+
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            result = remote.resolve_transcript_hgvs("NM_000321.3(RB1):c.2490-3C>G", "GRCh38")
+        self.assertEqual(result, [VcfLike("13", 48477003, "C", "G")])
+        self.assertEqual(len(calls), 2)  # one retry, VariantValidator answered
+        self.assertIn("NM_000321.3%3Ac.2490-3C%3EG", calls[1])  # no (RB1)
+        self.assertNotIn("RB1", calls[1])
+
+    def test_outage_message_says_the_mapper_was_down(self):
+        import urllib.error
+
+        def get_json(url, timeout):
+            if "variantvalidator" in url:
+                raise urllib.error.URLError("timed out")
+            return [{"NM_000321.3:c.2490-3C>G": {"warnings": ["Transcript NM_000321.3 not found"]}}]
+
+        with mock.patch.object(remote, "_get_json", side_effect=get_json):
+            with self.assertRaises(NormalizationError) as ctx:
+                remote.resolve_transcript_hgvs("NM_000321.3(RB1):c.2490-3C>G", "GRCh38")
+        message = str(ctx.exception)
+        self.assertIn("VariantValidator was unreachable", message)
+        self.assertIn("Transcript NM_000321.3 not found", message)
+        self.assertIn("Try again later", message)
 
 
 class LiftoverTests(unittest.TestCase):

@@ -52,6 +52,8 @@ def _parse_articles(xml_text: str) -> List[Dict[str, Any]]:
 
 class PubmedLiterature(Skill):
     name = "pubmed_literature"
+    source_name = "PubMed"
+    source_version = "PubMed (live E-utilities search)"
     description = (
         "Search PubMed (NCBI Entrez) for papers about this variant and return titles, years and the "
         "start of each abstract. Without a query it searches the gene plus the variant's HGVS and rsIDs. "

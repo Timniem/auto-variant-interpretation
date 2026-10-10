@@ -2,6 +2,7 @@
 HTTP and the LLM are faked. Run from backend/: python -m unittest -v"""
 
 import asyncio
+import sys
 import json
 import os
 import tempfile
@@ -57,6 +58,12 @@ CLINVAR_SUMMARY = {"result": {
               "germline_classification": {"description": "Uncertain significance"},
               "variation_set": [{"canonical_spdi": "NC_000017.11:43045711:G:C"}]},
 }}
+
+G2P_CSV = """g2p id,gene symbol,disease name,allelic requirement,confidence,molecular mechanism,panel
+G2P00001,BRCA1,BRCA1-related cancer predisposition,monoallelic_autosomal,definitive,loss of function,Cancer
+G2P00002,FBN1,FBN1-related Marfan syndrome,monoallelic_autosomal,definitive,dominant negative,Skeletal
+G2P00003,TESTG,TESTG-related disorder,monoallelic_autosomal,strong,loss of function,DD
+"""
 
 PUBMED_SEARCH = {"esearchresult": {"idlist": ["111"], "count": "1"}}
 PUBMED_XML = """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>111</PMID><Article>
@@ -136,7 +143,7 @@ def _cv(uid, title, classification, status="criteria provided, multiple submitte
             "germline_classification": {"description": classification, "review_status": status}}
 
 
-CLINVAR_MISSENSE_SEARCH = {"esearchresult": {"idlist": ["1", "2", "3", "4", "5", "6", "7"]}}
+CLINVAR_MISSENSE_SEARCH = {"esearchresult": {"count": "7", "retmax": "0", "webenv": "MCID_missense", "querykey": "1"}}
 CLINVAR_MISSENSE_SUMMARY = {"result": {"uids": ["1", "2", "3", "4", "5", "6", "7"],
     "1": _cv(1, "NM_007294.4(BRCA1):c.5000C>T (p.Thr1667Ile)", "Pathogenic"),
     "2": _cv(2, "NM_007294.4(BRCA1):c.4999A>C (p.Thr1667Pro)", "Likely pathogenic", "criteria provided, single submitter"),
@@ -269,6 +276,8 @@ def fake_http(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=CLINGEN_VALIDITY_CSV)
     if "ClinGen_gene_curation_list_GRCh38.tsv" in url:
         return httpx.Response(200, text=CLINGEN_DOSAGE_TSV)
+    if "gene2phenotype/api/panel/all/download" in url:
+        return httpx.Response(200, text=G2P_CSV)
     if "api-v3.monarchinitiative.org/v3/api/association" in url:
         return httpx.Response(200, json=MONARCH_BRCA1 if "HGNC%3A1100" in url or "HGNC:1100" in url else {"items": []})
     if "reg.genome.network/allele" in url:
@@ -300,7 +309,7 @@ def fake_http(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=GNOMAD_FOUND if found else GNOMAD_MISSING)
     if "esearch" in url and "db=clinvar" in url and "missense" in url:
         return httpx.Response(200, json=CLINVAR_MISSENSE_SEARCH)
-    if "esummary" in url and "db=clinvar" in url and "id=1%2C2" in url:
+    if "esummary" in url and "db=clinvar" in url and "WebEnv=MCID_missense" in url:
         return httpx.Response(200, json=CLINVAR_MISSENSE_SUMMARY)
     if "esearch" in url and "db=clinvar" in url:
         return httpx.Response(200, json=CLINVAR_SEARCH)
@@ -466,7 +475,7 @@ class ChainTests(unittest.TestCase):
         self.assertIn("agent_retry", types)
         # Missense: the PVS1 helper does not fit, so it is not prefetched.
         self.assertEqual([d["skill"] for t, d in events if t == "tool_call"],
-                         ["ensembl_vep", "gnomad", "clinvar", "gene_context", "mavedb_functional", "pubmed_literature"])
+                         ["ensembl_vep", "gnomad", "clinvar", "lovd", "gene_context", "mavedb_functional", "pubmed_literature"])
         # The model only sees the annotation and the papers, and gets no tools.
         prompt = scripted.calls[0]["messages"][0]["content"]
         self.assertIn("[pubmed_literature]", prompt)
@@ -551,6 +560,106 @@ class JobsApiTests(unittest.TestCase):
             self.assertTrue(tool["ok"], tool.get("error"))
             self.assertEqual(client.delete(f"/history/{job_id}").json(), {"deleted": True})
             self.assertEqual(client.get(f"/jobs/{job_id}").status_code, 404)
+
+    def test_running_job_is_listed_and_can_be_cancelled(self):
+        from fastapi.testclient import TestClient
+
+        import jobs
+        import main
+
+        async def slow(chain, ctx, emit, keep=None):
+            await asyncio.sleep(30)
+
+        with mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
+                mock.patch.object(jobs, "run_chain", slow), TestClient(main.app) as client:
+            job_id = client.post("/jobs", json={"variant": "NM_007294.4:c.5000C>T"}).json()["job_id"]
+            listed = next(e for e in client.get("/history").json() if e["id"] == job_id)
+            self.assertEqual((listed["status"], listed["input"]), ("running", "NM_007294.4:c.5000C>T"))
+            other = client.post("/jobs", json={"variant": "17-43045712-G-A"}).json()["job_id"]  # a second job runs alongside
+            self.assertEqual(client.post(f"/jobs/{job_id}/cancel").json(), {"status": "cancelled"})
+            self.assertEqual(client.get(f"/jobs/{job_id}").status_code, 404)  # cancelled before any result: not kept
+            ids = [e["id"] for e in client.get("/history").json()]
+            self.assertNotIn(job_id, ids)
+            self.assertIn(other, ids)
+            self.assertEqual(client.delete(f"/history/{other}").json(), {"deleted": True})  # removing a running job cancels it
+            self.assertNotIn(other, [e["id"] for e in client.get("/history").json()])
+
+    def test_vcf_is_capped_at_100_and_one_failure_does_not_stop_the_rest(self):
+        from fastapi.testclient import TestClient
+
+        import jobs
+        import main
+
+        def normalize(line, build=None, **kw):
+            pos = int(line.split("\t")[1])
+            return [BRCA1.model_copy(update={"pos": pos})]
+
+        async def fake_chain(chain, ctx, emit, keep=None):
+            if ctx.variant.pos == 1003:
+                raise RuntimeError("boom")
+            return {"variant": {"variant_id": ctx.variant.variant_id}}
+
+        rows = [f"17\t{1000 + i}\t.\tG\tA\n" for i in range(105)]
+        rows[5] = rows[4]  # a repeated variant
+        rows[10] = "17\t1010\n"  # an unreadable record
+        vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\n" + "".join(rows)
+        with mock.patch.object(jobs, "normalize", normalize), mock.patch.object(jobs, "run_chain", fake_chain), \
+                TestClient(main.app) as client:
+            job_id = client.post("/jobs/vcf", files={"file": ("cohort.vcf", vcf)}, data={"build": "GRCh38"}).json()["job_id"]
+            for _ in range(200):
+                job = client.get(f"/jobs/{job_id}").json()
+                if job["status"] != "running":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(job["status"], "done")
+        notices = [e["message"] for e in job["events"] if e["type"] == "notice"]
+        self.assertIn("105 variants; only the first 100", notices[0])
+        self.assertIn("1 record could not be read", notices[1])
+        self.assertIn("1 repeated variant interpreted once", notices[2])
+        started = [e for e in job["events"] if e["type"] == "variant_started"]
+        self.assertEqual(len(started), 100)  # skipped records do not count towards the 100
+        self.assertEqual(len(job["results"]), 99)  # the 100th failed and is reported
+        self.assertEqual([e["error"] for e in job["events"] if e["type"] == "variant_error"], ["RuntimeError: boom"])
+
+    def test_failed_tools_can_be_rerun(self):
+        from fastapi.testclient import TestClient
+
+        import jobs
+        import main
+
+        real = fake_http
+        state = {"down": True}
+
+        def flaky(request):
+            if state["down"] and "rest.ensembl.org/vep" in str(request.url):
+                return httpx.Response(503)
+            return real(request)
+
+        with patched_http(), mock.patch.object(sys.modules[__name__], "fake_http", flaky), \
+                mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
+                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), TestClient(main.app) as client:
+            job_id = client.post("/jobs", json={"variant": "17-43045712-G-A"}).json()["job_id"]
+            for _ in range(100):
+                job = client.get(f"/jobs/{job_id}").json()
+                if job["status"] != "running":
+                    break
+                time.sleep(0.05)
+            before = job["results"][0]
+            self.assertIn("ensembl_vep", [f["skill"] for f in before["failed_tools"]])
+            self.assertNotIn("gene", before["annotations"])
+            state["down"] = False
+            out = client.post(f"/jobs/{job_id}/variants/{BRCA1.variant_id}/rerun", json={"skills": ["ensembl_vep"]}).json()
+            reopened = client.get(f"/jobs/{job_id}").json()
+            nothing = client.post(f"/jobs/{job_id}/variants/{BRCA1.variant_id}/rerun", json={})
+        self.assertTrue(all(r["ok"] for r in out["rerun"]), out["rerun"])
+        self.assertIn("ensembl_vep", [r["skill"] for r in out["rerun"]])
+        self.assertEqual(out["result"]["failed_tools"], [])
+        self.assertEqual(out["result"]["annotations"]["gene"], "BRCA1")
+        self.assertEqual(out["result"]["annotations"]["transcript_basis"], "MANE Select")
+        self.assertEqual(reopened["results"][0]["failed_tools"], [])
+        types = [e["type"] for e in reopened["events"]]
+        self.assertLess(types.index("variant_rescored"), types.index("job_finished"))  # replays before the end
+        self.assertEqual(nothing.status_code, 409)
 
     def test_settings_hide_secrets(self):
         from fastapi.testclient import TestClient

@@ -3,6 +3,7 @@ uvicorn
 python-multipart
 python-dotenv
 httpx
+cryptography
 pyyaml
 anthropic
 openai

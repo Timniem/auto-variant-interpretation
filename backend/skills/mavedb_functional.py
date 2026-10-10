@@ -104,6 +104,8 @@ def histogram(scores: List[float], bins: int = BINS) -> Tuple[List[float], List[
 
 class MavedbFunctional(Skill):
     name = "mavedb_functional"
+    source_name = "MaveDB"
+    source_version = "MaveDB API v1 (score sets are versioned by URN)"
     description = (
         "Find lab-measured functional scores for this exact variant (and the same amino-acid change) in MaveDB "
         "multiplexed assays (deep mutational scans, saturation genome editing), with each assay's calibrated "

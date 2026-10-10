@@ -16,6 +16,12 @@ from skills.mavedb_functional import classify, genomic_hgvs, primary_calibration
 from skills.pvs1_helper import Transcript, nmd_predicted  # noqa: E402
 
 
+async def direct(ctx, handler):
+    """Run gene_context without the registry (which would re-annotate the gene from VEP)."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        return await gene_context.GeneContext().run(ctx, http)
+
+
 class GeneContextTests(unittest.TestCase):
     def setUp(self):
         gene_context._cache.clear()
@@ -54,6 +60,58 @@ class GeneContextTests(unittest.TestCase):
         self.assertIsNone(gene_context.lof_mechanism(None, {"oe_lof_upper": 1.1, "pli": 0.0}, [])[0])
         recessive = [{"moi": "Autosomal recessive", "classification": "Definitive"}]
         self.assertTrue(gene_context.lof_mechanism(None, None, recessive)[0])
+
+    def test_mechanism_cascade(self):
+        constrained = {"oe_lof_upper": 0.3, "pli": 1.0}
+        self.assertEqual(gene_context.lof_mechanism("3", constrained, [])[2], "ClinGen dosage")
+        g2p = gene_context.g2p_lof([{"gene symbol": "X", "molecular mechanism": "loss of function", "confidence": "strong",
+                                      "disease name": "X disorder"}])
+        self.assertEqual(gene_context.lof_mechanism(None, constrained, [], g2p)[2], "Gene2Phenotype")
+        self.assertIsNone(gene_context.g2p_lof([{"molecular mechanism": "loss of function", "confidence": "limited"}]))
+        self.assertIsNone(gene_context.g2p_lof([{"molecular mechanism": "dominant negative", "confidence": "definitive"}]))
+        self.assertEqual(gene_context.lof_mechanism(None, constrained, [], None, 5)[2], "ClinVar")
+        self.assertEqual(gene_context.lof_mechanism(None, constrained, [], None, 2)[2], "gnomAD constraint")  # too few
+        self.assertEqual(gene_context.lof_mechanism(None, None, [], None, 1)[:1], (None,))
+        self.assertTrue(gene_context.lof_title("NM_1.1(G):c.10C>T (p.Arg4Ter)"))
+        self.assertTrue(gene_context.lof_title("NM_1.1(G):c.10del (p.Glu4fs)"))
+        self.assertFalse(gene_context.lof_title("NM_1.1(G):c.10C>T (p.Arg4Trp)"))
+
+    def test_g2p_and_clinvar_decide_before_constraint(self):
+        # No ClinGen dosage for TESTG: Gene2Phenotype establishes LoF; ClinVar is not queried.
+        g = BRCA1.model_copy()
+        ctx = CaseContext(variant=g, annotations={"gene": "TESTG", "gene_id": "ENSG00000012048"})
+        calls = []
+        real = fx.fake_http
+
+        def spy(request):
+            calls.append(str(request.url))
+            return real(request)
+
+        result = run(direct(ctx, spy))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(ctx.annotations["gene_context"]["lof_source"], "Gene2Phenotype")
+        self.assertFalse(any("db=clinvar" in u for u in calls))
+
+        # FBN1 in G2P is dominant negative: fall through to ClinVar, which has 3 P/LP LoF records (1+ star).
+        gene_context._cache.clear()
+        summary = {"result": {"uids": ["1", "2", "3", "4"], **{
+            str(i): {"title": f"NM_1.1(FBN1):c.{i}C>T (p.Arg{i}{'Ter' if i < 4 else 'Trp'})",
+                     "germline_classification": {"description": "Pathogenic", "review_status": "criteria provided, single submitter"}}
+            for i in range(1, 5)}}}
+
+        def clinvar(request):
+            url = str(request.url)
+            if "esearch" in url and "db=clinvar" in url:
+                return httpx.Response(200, json={"esearchresult": {"idlist": ["1", "2", "3", "4"]}})
+            if "esummary" in url and "db=clinvar" in url:
+                return httpx.Response(200, json=summary)
+            return real(request)
+
+        ctx = CaseContext(variant=g, annotations={"gene": "FBN1", "gene_id": "ENSG00000012048"})
+        result = run(direct(ctx, clinvar))
+        gc = ctx.annotations["gene_context"]
+        self.assertEqual((gc["lof_mechanism"], gc["lof_source"]), (True, "ClinVar"))
+        self.assertEqual(result.evidence[0].data["clinvar_lof"], 3)
 
     def test_one_source_down_still_answers(self):
         real = fx.fake_http
@@ -148,6 +206,31 @@ def pvs1(consequence, mechanism=True, variant=None, **ann):
         return run(registry.run("pvs1_helper", ctx))
 
 
+class RetryTests(unittest.TestCase):
+    def test_brief_outage_is_retried(self):
+        from skills import _retry
+
+        calls = []
+
+        def flaky(request):
+            calls.append(1)
+            return httpx.Response(503 if len(calls) < 3 else 200, json={"ok": True})
+
+        async def go():
+            transport = _retry.RetryTransport(httpx.MockTransport(flaky))
+            async with httpx.AsyncClient(transport=transport) as http:
+                return await http.get("https://rest.ensembl.org/sequence/id/X")
+
+        with mock.patch.object(_retry, "DELAYS", (0, 0)):
+            self.assertEqual(run(go()).status_code, 200)
+            self.assertEqual(len(calls), 3)
+            calls.clear()
+            down = lambda request: calls.append(1) or httpx.Response(503)  # noqa: E731
+            with mock.patch.object(_retry.RetryTransport, "__init__", lambda self, inner=None: setattr(self, "inner", httpx.MockTransport(down))):
+                self.assertEqual(run(go()).status_code, 503)  # still down after two retries: the error is reported
+            self.assertEqual(len(calls), 3)
+
+
 class Pvs1Tests(unittest.TestCase):
     def test_transcript_coordinates(self):
         tx = Transcript(TEST_LOOKUP, TEST_CDS)
@@ -172,6 +255,33 @@ class Pvs1Tests(unittest.TestCase):
         self.assertEqual(ev.scores[0].acmg, "PVS1")
         self.assertEqual(ev.scores[0].display, "Very strong")
         self.assertEqual(ev.views[0].data["rows"][2][:2], ["Predicted to undergo NMD?", "yes"])
+
+    def test_cds_from_the_genome_when_ensembl_sequence_is_down(self):
+        # The CDS pieces at their genomic positions (exon parts within the translation 1050..3249).
+        pieces = {1050: TEST_CDS[:50], 2000: TEST_CDS[50:200], 3000: TEST_CDS[200:]}
+        lookup = {**TEST_LOOKUP, "seq_region_name": "1"}
+
+        def handler(request):
+            url = str(request.url)
+            if "lookup/id/ENSTTEST" in url:
+                return httpx.Response(200, json=lookup)
+            if "sequence/id/ENSTTEST" in url:
+                return httpx.Response(503)
+            if "api.genome.ucsc.edu/getData/sequence" in url:
+                start = int(request.url.params["start"]) + 1
+                self.assertEqual(request.url.params["chrom"], "chr1")
+                return httpx.Response(200, json={"dna": pieces[start].lower()})
+            return fx.fake_http(request)
+
+        ctx = CaseContext(variant=BRCA1, ran=["ensembl_vep", "gene_context"],
+                          annotations={"transcript": "ENSTTEST.1", "consequence": ["stop_gained"], "protein_start": 20,
+                                       "gene_context": {"lof_mechanism": True, "lof_why": "test"}})
+        with mock.patch.object(fx, "fake_http", handler), patched_http():
+            result = run(registry.run("pvs1_helper", ctx))
+        self.assertTrue(result.ok, result.error)
+        ev = result.evidence[0]
+        self.assertEqual(ev.data["suggested"], "very_strong")
+        self.assertEqual(ev.views[0].data["rows"][0][:2], ["Coding sequence", "from the genome (UCSC)"])
 
     def test_last_exon_nonsense_escapes_nmd(self):
         ev = pvs1("stop_gained", protein_start=140).evidence[0]

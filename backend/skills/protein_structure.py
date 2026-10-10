@@ -7,8 +7,8 @@
    mutant. The mutant is superposed on the wildtype so both can be overlaid,
    with the RMSD and the change in pLDDT. With BIOHUB_API_KEY set (and the
    `esm` package installed) this is ESMFold2 on the Biohub Platform; otherwise
-   the public ESM Atlas ESMFold API. ESMFOLD_URL, a server that takes a
-   sequence and returns a PDB, overrides both.
+   the public ESM Atlas ESMFold API. The ESMFOLD_URL environment variable, a
+   server that takes a sequence and returns a PDB, overrides both.
 
 Both are drawn with py3Dmol. `structure_view()` returns the py3Dmol view, so
 the same picture can be made in a notebook:
@@ -18,6 +18,7 @@ the same picture can be made in a notebook:
 """
 
 import asyncio
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -171,7 +172,7 @@ class ProteinStructure(Skill):
         "highlighted and its pLDDT confidence, and ESMFold folds of the surrounding region for wildtype and "
         "mutant, superposed, with RMSD and pLDDT change. Context only; predicted structures are not ACMG evidence."
     )
-    optional_secrets = ["ESMFOLD_URL", biohub.SECRET]
+    optional_secrets = [biohub.SECRET]
     required_packages = {"numpy": "numpy", "py3Dmol": "py3Dmol"}
     toolbox = True
     applies_to = ["missense"]
@@ -276,7 +277,7 @@ class ProteinStructure(Skill):
     def _use_biohub() -> bool:
         from .registry import _importable
 
-        return not settings.get_secret("ESMFOLD_URL") and bool(settings.get_secret(biohub.SECRET)) \
+        return not os.environ.get("ESMFOLD_URL") and bool(settings.get_secret(biohub.SECRET)) \
             and all(_importable(m) for m in biohub.PACKAGES)
 
     def _fold_name(self) -> str:
@@ -285,7 +286,7 @@ class ProteinStructure(Skill):
     async def _esmfold(self, http: httpx.AsyncClient, sequence: str) -> str:
         if self._use_biohub():
             return await asyncio.to_thread(biohub.fold, sequence)
-        url = settings.get_secret("ESMFOLD_URL") or ESMFOLD_URL
+        url = os.environ.get("ESMFOLD_URL") or ESMFOLD_URL
         r = await http.post(url, content=sequence, headers={"Content-Type": "text/plain"}, timeout=90)
         r.raise_for_status()
         if "ATOM" not in r.text:

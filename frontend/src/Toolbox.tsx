@@ -5,6 +5,7 @@ import { Button } from './ui/button'
 import { ViewBlock } from './Views'
 import { InfoTip } from './Explain'
 import { TOOL_HELP } from './glossary'
+import { Dismissible } from './Dismissible'
 import { shortSeq } from './utils'
 import { Chevron, CollapseGroup, useCollapsed } from './Collapsible'
 import { api, type NormalizedVariant, type Skill, type SkillResult, type VariantResult } from './api'
@@ -29,10 +30,15 @@ const title = (name: string) => TOOLS[name]?.[0] ?? name.replace(/_/g, ' ').repl
 
 type Run = { loading: boolean; result?: SkillResult; error?: string }
 
-export function ToolboxView({ jobId, results, pending }: { jobId: string | null; results: VariantResult[]; pending: NormalizedVariant[] }) {
+export function ToolboxView({ jobId, results, pending, variantId: shared, onVariant }: {
+  jobId: string | null; results: VariantResult[]; pending: NormalizedVariant[]
+  variantId?: string | null; onVariant?: (variantId: string) => void  // shared with the Score tab's open variant
+}) {
   const [skills, setSkills] = useState<Skill[]>([])
   const [loadError, setLoadError] = useState('')
-  const [variantId, setVariantId] = useState('')
+  const [own, setOwn] = useState('')
+  const variantId = shared ?? own
+  const setVariantId = onVariant ?? setOwn
   const [args, setArgs] = useState<Record<string, Record<string, string>>>({})
   const [runs, setRuns] = useState<Record<string, Run>>({})
 
@@ -119,11 +125,13 @@ export function ToolboxView({ jobId, results, pending }: { jobId: string | null;
                   {state?.result ? 'Run again' : 'Run'}
                 </Button>
             </>}>
-            {state?.error && <p className="text-xs text-destructive">{state.error}</p>}
-            {state?.result && !state.result.ok && <p className="text-xs text-destructive">{state.result.error}</p>}
+            {state?.error && <Dismissible key={state.error} className="text-xs text-destructive">{state.error}</Dismissible>}
+            {state?.result && !state.result.ok && (
+              <Dismissible key={state.result.error ?? ''} className="text-xs text-destructive">{state.result.error}</Dismissible>
+            )}
             {state?.result?.ok && state.result.evidence.map((ev, i) => (
               <div key={i} className="space-y-4 border-t pt-3">
-                <p className="text-sm">{ev.summary}</p>
+                <p className="text-sm">{shortSeq(ev.summary)}</p>
                 {(ev.views ?? []).map((view, j) => <ViewBlock key={j} view={view} />)}
                 {ev.links.length > 0 && (
                   <div className="flex flex-wrap gap-3 text-xs">
@@ -146,7 +154,7 @@ function ToolCard({ name, description, misfit, hasBody, controls, children }: {
 }) {
   const [open, setOpen] = useCollapsed()
   return (
-    <section className={`rounded-xl border bg-card p-4 space-y-3 ${misfit ? 'opacity-60' : ''}`}
+    <section className={`min-w-0 break-words rounded-xl border bg-card p-4 space-y-3 ${misfit ? 'opacity-60' : ''}`}
       aria-label={title(name)} aria-disabled={misfit ? true : undefined}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1 space-y-1">

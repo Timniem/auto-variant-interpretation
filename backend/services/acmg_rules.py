@@ -124,6 +124,71 @@ def _evidence(results: Iterable[SkillResult], skill: str) -> List[Dict[str, Any]
     return []
 
 
+# How a skill's source is named when its result has no source_name (older saved results).
+SOURCE_NAMES = {"gnomad": "gnomAD", "clinvar": "ClinVar", "ensembl_vep": "Ensembl VEP", "mavedb_functional": "MaveDB",
+                "pubmed_literature": "PubMed", "pvs1_helper": "PVS1 helper", "gene_context": "Gene context",
+                "alphagenome_avi": "AlphaGenome", "lovd": "LOVD"}
+
+
+def _source(results: Iterable[SkillResult], skill: str, url: Optional[str] = None, name: Optional[str] = None,
+            match: Optional[str] = None) -> List[Dict[str, Any]]:
+    """One source entry for a criterion: name, link, data release and when it was accessed.
+    `url` overrides the link; `match` picks the first of the skill's links containing it."""
+    for r in results:
+        if r.skill == skill and r.ok and r.evidence:
+            e = r.evidence[0]
+            links = [link for ev in r.evidence for link in ev.links]
+            link = url or next((x for x in links if match and match in x), None) or (links[0] if links else None)
+            return [{"name": name or SOURCE_NAMES.get(skill, skill), "url": link, "version": e.version, "accessed": e.accessed}]
+    return []
+
+
+def _score_skill(results: Iterable[SkillResult], tool: str) -> Optional[str]:
+    for r in results:
+        if any(s.tool == tool for e in r.evidence for s in e.scores):
+            return r.skill
+    return None
+
+
+def _paper_sources(papers: List[Dict[str, Any]], results: Iterable[SkillResult]) -> List[Dict[str, Any]]:
+    base = (_source(results, "pubmed_literature") or [{}])[0]
+    return [{"name": f"PubMed {p['pmid']}", "url": p.get("link") or f"https://pubmed.ncbi.nlm.nih.gov/{p['pmid']}/",
+             "title": p.get("title"), "version": None, "accessed": p.get("accessed") or base.get("accessed")} for p in papers]
+
+
+def _clinvar_records(records: List[Dict[str, Any]], results: Iterable[SkillResult]) -> List[Dict[str, Any]]:
+    base = (_source(results, "clinvar") or [{}])[0]
+    return [{"name": f"ClinVar {x.get('accession') or x.get('id')}",
+             "url": f"https://www.ncbi.nlm.nih.gov/clinvar/variation/{x['id']}/" if x.get("id") else base.get("url"),
+             "version": base.get("version"), "accessed": base.get("accessed")} for x in records]
+
+
+def lovd_calls(results: Iterable[SkillResult]) -> List[Dict[str, Any]]:
+    """LOVD's entries for this exact variant, one row per LOVD instance, shown next to ours like ClinVar's."""
+    base = (_source(results, "lovd") or [{}])[0]
+    out = []
+    for d in _evidence(results, "lovd"):
+        if d.get("match") != "exact":
+            continue
+        records = d.get("records") or []
+        url = records[0]["url"] if len(records) == 1 else f"{d.get('instance')}/genes/{d.get('gene')}"
+        out.append({"instance": d.get("instance_name"), "entries": d.get("entries"), "times_reported": d.get("times_reported"),
+                    "concluded": d.get("concluded") or [], "reported": d.get("reported") or [], "consensus": d.get("consensus"),
+                    "classifications": d.get("classifications") or [], "classifications_read": d.get("classifications_read", False),
+                    "records": [{"id": r.get("id"), "url": r.get("url"), "dna": r.get("dna"), "concluded": r.get("concluded"),
+                                 "classification": r.get("classification"),
+                                 "reported": r.get("reported"), "times_reported": r.get("times_reported"),
+                                 "owned_by": r.get("owned_by"), "created": r.get("created")} for r in records[:10]],
+                    "source": {"name": d.get("instance_name") or "LOVD", "url": url,
+                               "version": base.get("version"), "accessed": base.get("accessed")}})
+    return out
+
+
+# Where the loss-of-function mechanism behind PVS1 was read (gene_context's lof_source).
+LOF_LINKS = {"ClinGen dosage": "clinicalgenome", "ClinGen validity": "clinicalgenome", "Gene2Phenotype": "gene2phenotype",
+             "gnomAD constraint": "gnomad"}
+
+
 def _clinvar_label(r: Dict[str, Any]) -> str:
     stars = review_stars(r.get("review_status"))
     return f"{r.get('title')}, {r.get('classification')} ({'★' * stars or 'no stars'})"
@@ -167,12 +232,14 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     met: List[Dict[str, Any]] = []
     notes: List[str] = []
 
-    def add(code: str, strength: str, rationale: str, source: str, ref: str, departure: Optional[str] = None) -> None:
+    def add(code: str, strength: str, rationale: str, source: str, ref: str, departure: Optional[str] = None,
+            sources: Optional[List[Dict[str, Any]]] = None) -> None:
         met.append({"code": code, "strength": strength, "rationale": rationale, "source": source, "ref": ref,
-                    "departure": departure})
+                    "departure": departure, "sources": sources or []})
 
     # Population
     pop = _data(results, "gnomad")
+    gnomad_src = _source(results, "gnomad")
     clingen = framework in ("clingen", "clingen_table5")
     pm2_strength, pm2_ref = ("supporting", "ACMG 2015 PM2; SVI PM2 2020") if clingen else ("moderate", "ACMG 2015 PM2")
     x_linked = "XL" in moi
@@ -180,21 +247,22 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         af = pop.get("faf95") if pop.get("faf95") is not None else pop.get("af")
         label = "grpmax FAF95" if pop.get("faf95") is not None else "allele frequency"
         if not pop.get("found") or not pop.get("ac"):
-            add("PM2", pm2_strength, "Absent from gnomAD v4 (coverage at the site not checked).", "gnomAD v4", pm2_ref)
+            add("PM2", pm2_strength, "Absent from gnomAD v4 (coverage at the site not checked).", "gnomAD v4", pm2_ref, sources=gnomad_src)
         elif af is not None:
             bs1 = RULES["BS1_af_recessive"] if recessive_only or not moi else RULES["BS1_af_dominant"]
             if af >= RULES["BA1_af"]:
-                add("BA1", "stand_alone", f"gnomAD {label} {af:.2%} is at least {RULES['BA1_af']:.0%}.", "gnomAD v4", "ACMG 2015 BA1")
+                add("BA1", "stand_alone", f"gnomAD {label} {af:.2%} is at least {RULES['BA1_af']:.0%}.", "gnomAD v4", "ACMG 2015 BA1", sources=gnomad_src)
             elif af >= bs1:
                 add("BS1", "strong", f"gnomAD {label} {af:.2e} is above {bs1} (generic cut-off for "
                                      f"{'recessive' if recessive_only or not moi else 'dominant or X-linked'} disease).",
-                    "gnomAD v4", "ACMG 2015 BS1", "Generic frequency cut-off; ACMG 2015 asks for a disease-specific maximum.")
+                    "gnomAD v4", "ACMG 2015 BS1", "Generic frequency cut-off; ACMG 2015 asks for a disease-specific maximum.", sources=gnomad_src)
             elif x_linked and pop.get("hemizygotes"):
                 notes.append(f"PM2 not applied: {pop['hemizygotes']} hemizygous carrier(s) in gnomAD for an X-linked gene.")
             elif af <= (pm2 := RULES["PM2_af_recessive"] if recessive_only else RULES["PM2_af_dominant"]):
                 add("PM2", pm2_strength, f"gnomAD {label} {af:.2e} is at most {pm2} (very rare).", "gnomAD v4", pm2_ref,
                     None if recessive_only else "ACMG 2015 asks for absence in dominant disease; a very low "
-                                                "frequency is allowed here, as many ClinGen expert panels do.")
+                                                "frequency is allowed here, as many ClinGen expert panels do.",
+                    sources=gnomad_src)
     else:
         notes.append("No gnomAD result, so PM2, BS1 and BA1 were not evaluated.")
     pm2_met = any(c["code"] == "PM2" for c in met)
@@ -204,17 +272,24 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     if null.get("applies") and null.get("strength"):
         strength, mechanism = null["strength"], null.get("lof_mechanism")
         term = str(null.get("consequence", "")).replace("_", " ")
+        pvs1_src = _source(results, "pvs1_helper")
         if mechanism is True:
-            from_constraint = str(gene.get("lof_why") or "").startswith("gnomAD constraint")
-            add("PVS1", strength, f"{term.capitalize()}; PVS1 decision tree gives {strength.replace('_', ' ')}.",
+            source = gene.get("lof_source") or ("gnomAD constraint" if str(gene.get("lof_why") or "").startswith("gnomAD constraint") else None)
+            add("PVS1", strength, f"{term.capitalize()}; PVS1 decision tree gives {strength.replace('_', ' ')}."
+                + (f" Loss of function is a disease mechanism per {source}." if source else ""),
                 "PVS1 helper", "ACMG 2015 PVS1; Abou Tayoun 2018",
-                "Loss of function as the disease mechanism is inferred from gnomAD constraint only (no ClinGen "
-                "haploinsufficiency curation); Abou Tayoun 2018 asks for an established mechanism." if from_constraint else None)
+                "Loss of function as the disease mechanism is inferred from gnomAD constraint only (no ClinGen dosage, "
+                "Gene2Phenotype or ClinVar LoF evidence); Abou Tayoun 2018 asks for an established mechanism."
+                if source == "gnomAD constraint" else None,
+                pvs1_src + (_source(results, "gene_context", name=f"Gene context: {source}", match=LOF_LINKS.get(source),
+                                    url=f"https://www.ncbi.nlm.nih.gov/clinvar/?term={ann.get('gene')}[gene]"
+                                    if source == "ClinVar" and ann.get("gene") else None) if source else []))
         elif mechanism is None and _weaker(strength):
             add("PVS1", _weaker(strength), f"{term.capitalize()}; PVS1 tree gives {strength.replace('_', ' ')}, one step "
                                            "lower because loss of function is not established for this gene.",
                 "PVS1 helper", "ACMG 2015 PVS1; Abou Tayoun 2018",
-                "Abou Tayoun 2018 does not apply PVS1 until loss of function is an established mechanism.")
+                "Abou Tayoun 2018 does not apply PVS1 until loss of function is an established mechanism.",
+                pvs1_src + _source(results, "gene_context"))
         else:
             notes.append("PVS1 not applied: loss of function is not a disease mechanism for this gene.")
     pvs1 = next((c for c in met if c["code"] == "PVS1"), None)
@@ -243,6 +318,11 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     if splice is not None and splice >= RULES["SpliceAI_PP3"]:
         pp3.append(("supporting", f"SpliceAI {splice:.2f} predicts a splicing effect"))
     once = " Counted once for all predictors."
+    predictor_src: List[Dict[str, Any]] = []
+    for tool in ("REVEL", "CADD", "SpliceAI"):
+        skill = _score_skill(results, tool)
+        if skill and not any(x["name"] == SOURCE_NAMES.get(skill, skill) for x in predictor_src):
+            predictor_src += _source(results, skill)
     if pp3 and pp3_blocked:
         notes.append("PP3 not added on top of PVS1 (same predicted effect; Walker 2023).")
     elif pp3:
@@ -250,14 +330,15 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         add("PP3", best[0], "; ".join(why for _, why in pp3) + "." + once,
             ", ".join(why.split(" ")[0] for _, why in pp3), "ACMG 2015 PP3; Pejaver 2022; Walker 2023",
             "Walker 2023 does not combine PP3 with PVS1 for the same splice effect; added because "
-            "PP3_with_reduced_PVS1 is on." if pvs1 else None)
+            "PP3_with_reduced_PVS1 is on." if pvs1 else None, predictor_src)
     elif is_missense and bp4 and (splice is None or splice <= RULES["SpliceAI_BP4"]):
         best = max(bp4, key=lambda x: STRENGTH_ORDER.index(x[0]))
         add("BP4", best[0], best[1] + (f" and SpliceAI {splice:.2f}" if splice is not None else "") + " predict no impact." + once,
-            best[1].split(" ")[0] + (", SpliceAI" if splice is not None else ""), "ACMG 2015 BP4; Pejaver 2022; Walker 2023")
+            best[1].split(" ")[0] + (", SpliceAI" if splice is not None else ""), "ACMG 2015 BP4; Pejaver 2022; Walker 2023",
+            sources=predictor_src)
     elif consequence & SILENT and not consequence & SPLICE_CANONICAL and splice is not None and splice <= RULES["SpliceAI_BP4"]:
         add("BP4", "supporting", f"SpliceAI {splice:.2f} predicts no splicing effect." + once, "SpliceAI",
-            "ACMG 2015 BP4; Walker 2023")
+            "ACMG 2015 BP4; Walker 2023", sources=predictor_src)
 
     # Same residue in ClinVar: PS1 (same amino-acid change) or PM5 (another missense), one of them.
     # Only ClinVar records with criteria (1+ star); "established" pathogenic (P, 2+ stars) gives the full
@@ -278,29 +359,34 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         add(code, strength, ("Same amino-acid change, different nucleotide, is " if code == "PS1" else
                              "Another missense at this residue is ") + "; ".join(_clinvar_label(x) for x in records[:3]) + "."
             + ("" if established else " Not an established pathogenic call (P with 2+ stars), so one step lower."),
-            "ClinVar", f"ACMG 2015 {code}" + ("" if code == "PS1" else " (check it is at least as damaging, e.g. Grantham)"))
+            "ClinVar", f"ACMG 2015 {code}" + ("" if code == "PS1" else " (check it is at least as damaging, e.g. Grantham)"),
+            sources=_clinvar_records(records[:3], results))
 
     # Protein length change
     if consequence & INFRAME and not pvs1:
         add("PM4", "moderate", f"{', '.join(sorted(consequence & INFRAME)).replace('_', ' ')} changes the protein length "
-                               "(not checked: repeat region, which would make it BP3).", "Ensembl VEP", "ACMG 2015 PM4")
+                               "(not checked: repeat region, which would make it BP3).", "Ensembl VEP", "ACMG 2015 PM4",
+            sources=_source(results, "ensembl_vep"))
 
     # Gene missense constraint
     mis_z = (gene.get("constraint") or {}).get("mis_z")
     if is_missense and mis_z is not None and mis_z >= RULES["PP2_missense_z"]:
         add("PP2", "supporting", f"Missense in a missense-constrained gene (gnomAD missense Z {mis_z:.2f}).",
             "gnomAD constraint", "ACMG 2015 PP2",
-            "ACMG 2015 also asks that missense variants are a common disease mechanism in this gene; not checked.")
+            "ACMG 2015 also asks that missense variants are a common disease mechanism in this gene; not checked.",
+            _source(results, "gene_context", name="gnomAD v4.1 gene constraint", match="gnomad"))
 
     # Functional: one PS3 or BS3, the strongest of MaveDB (calibrated) and the papers
-    functional: List[tuple] = []  # (code, strength, rationale, source, ref, departure)
+    functional: List[tuple] = []  # (code, strength, rationale, source, ref, departure, sources)
     for s in _data(results, "mavedb_functional").get("score_sets") or []:
         fc = s.get("classification") or {}
         if s.get("match") == "this variant" and fc.get("criterion") in ("PS3", "BS3") and fc.get("strength"):
             strength = {"very strong": "very_strong"}.get(fc["strength"], fc["strength"])
             if strength in STRENGTH_ORDER:
                 functional.append((fc["criterion"], strength, f"{s.get('title')}: score {s.get('score'):.3g}, {fc.get('label')} "
-                                   "(calibrated assay).", "MaveDB", "ACMG 2015 PS3/BS3; Brnich 2019", None))
+                                   "(calibrated assay).", "MaveDB", "ACMG 2015 PS3/BS3; Brnich 2019", None,
+                                   _source(results, "mavedb_functional", name=f"MaveDB {s.get('urn')}",
+                                           url=f"https://mavedb.org/score-sets/{s['urn']}" if s.get("urn") else None)))
     papers = [p for p in (literature or []) if p.get("stance") != "not_about_variant" and p.get("retrieved", True)]
     for code, effect in (("PS3", "damaging"), ("BS3", "normal")):
         found = [p for p in papers if p.get("functional") == effect]
@@ -308,13 +394,14 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
             functional.append((code, RULES["PS3_papers_strength"],
                                f"{len(found)} paper(s) report a {effect} effect in a functional study ({_pmids(found)}). "
                                "Supporting until the assay's validation is checked; a well-validated assay can raise it "
-                               "to moderate or strong.", "PubMed", "ACMG 2015 PS3/BS3; Brnich 2019", None))
+                               "to moderate or strong.", "PubMed", "ACMG 2015 PS3/BS3; Brnich 2019", None,
+                               _paper_sources(found, results)))
     if functional:
         if {f[0] for f in functional} == {"PS3", "BS3"}:
             notes.append("Functional evidence conflicts (PS3 and BS3 sources); the stronger one is used. Review it.")
-        code, strength, rationale, source, ref, departure = max(functional, key=lambda f: STRENGTH_ORDER.index(f[1]))
+        code, strength, rationale, source, ref, departure, srcs = max(functional, key=lambda f: STRENGTH_ORDER.index(f[1]))
         add(code, strength, rationale + (" Counted once for all functional evidence." if len(functional) > 1 else ""),
-            source, ref, departure)
+            source, ref, departure, srcs)
 
     # Patients and families from the papers
     confirmed = [p for p in papers if p.get("de_novo") == "confirmed"]
@@ -327,7 +414,7 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         notes.append(f"{n} affected carrier reported; PS4 needs multiple unrelated patients (ACMG 2015 note 2).")
     elif n and pm2_met:
         add("PS4", strength, f"{n} unrelated affected carrier(s) reported ({_pmids(probands)}), and rare in gnomAD.",
-            "PubMed", "ACMG 2015 PS4 note 2")
+            "PubMed", "ACMG 2015 PS4 note 2", sources=_paper_sources(probands, results))
     elif n:
         notes.append(f"{n} affected carrier(s) reported, but PS4 needs the variant to be rare in gnomAD (PM2).")
     if clingen and (confirmed or assumed):
@@ -338,17 +425,19 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         strength = _band(score, [(4, "very_strong"), (2, "strong"), (1, "moderate"), (0.5, "supporting")], True)
         add("PS2" if confirmed else "PM6", strength,
             f"De novo: {len(confirmed)} confirmed, {len(assumed)} assumed ({_pmids(confirmed + assumed)}); "
-            f"{score:g} point(s).", "PubMed", "ACMG 2015 PS2/PM6; SVI de novo")
+            f"{score:g} point(s).", "PubMed", "ACMG 2015 PS2/PM6; SVI de novo", sources=_paper_sources(confirmed + assumed, results))
     elif confirmed:
-        add("PS2", "strong", f"De novo with confirmed parentage ({_pmids(confirmed)}).", "PubMed", "ACMG 2015 PS2")
+        add("PS2", "strong", f"De novo with confirmed parentage ({_pmids(confirmed)}).", "PubMed", "ACMG 2015 PS2",
+            sources=_paper_sources(confirmed, results))
     elif assumed:
-        add("PM6", "moderate", f"De novo, parentage not confirmed ({_pmids(assumed)}).", "PubMed", "ACMG 2015 PM6")
+        add("PM6", "moderate", f"De novo, parentage not confirmed ({_pmids(assumed)}).", "PubMed", "ACMG 2015 PM6",
+            sources=_paper_sources(assumed, results))
     seg = [p for p in papers if (p.get("meioses") or 0) > 0]
     meioses = sum(p["meioses"] for p in seg)
     strength = _band(meioses, RULES["PP1_meioses"], True) if meioses else None
     if strength:
         add("PP1", strength, f"Segregates with disease over {meioses} informative meioses ({_pmids(seg)}).", "PubMed",
-            "ACMG 2015 PP1; Jarvik 2016")
+            "ACMG 2015 PP1; Jarvik 2016", sources=_paper_sources(seg, results))
     if papers:
         notes.append("Literature counts come from the model reading the abstracts; check the papers before relying on them.")
 
@@ -359,7 +448,8 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     if exact:
         stars = review_stars(exact.get("review_status"))
         clinvar_call = {"classification": exact.get("classification"), "review_status": exact.get("review_status"),
-                        "stars": stars, "accession": exact.get("accession"), "id": exact.get("id")}
+                        "stars": stars, "accession": exact.get("accession"), "id": exact.get("id"),
+                        "source": (_clinvar_records([exact], results) or [None])[0]}
 
     pairs = [(c["code"], c["strength"]) for c in met]
     classification = classify_points(pairs) if framework == "clingen" else classify(pairs)
@@ -381,6 +471,7 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         "points": points(pairs),
         "table5": classify(pairs),
         "clinvar": clinvar_call,
+        "lovd": lovd_calls(results),
         "categories": categories,
         "rationale": "Not evaluated (need case data or manual curation): " + NOT_EVALUATED + ".",
         "notes": notes,

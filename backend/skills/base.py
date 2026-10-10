@@ -49,7 +49,8 @@ class View(BaseModel):
                  "tracks": [{"label", "x0", "step", "ref": [num], "alt": [num]}],
                  "transcripts": [{"id", "name", "strand", "exons": [{"start", "end"}], "cds": [...]}]}
                  REF/ALT genome tracks drawn with Plotly, 1-based coordinates
-      bars       {"items": [{"label", "value", "highlight"?}], "y_label": str, "threshold": num?}
+      bars       {"items": [{"label", "value", "highlight"?, "role"?: "variant" | "wildtype"}], "y_label": str, "threshold": num?}
+                 role "variant" is drawn in the variant colour, "wildtype" as the reference (often value 0)
       lollipop   {"length": int, "mark": int?, "domains": [{"start", "end", "name", "color"}],
                   "series": [{"name", "color", "side": "up" | "down", "visible": bool,
                               "points": [{"pos", "height", "label"}]}], "y_labels": {"up", "down"}}
@@ -75,6 +76,10 @@ class Evidence(BaseModel):
     links: List[str] = Field(default_factory=list)
     scores: List[Score] = Field(default_factory=list)
     views: List[View] = Field(default_factory=list)  # never sent to a model
+    # Provenance, shown with each criterion and in the report: the data release (when known) and the
+    # UTC time the source was queried. The registry fills both after a skill runs.
+    version: Optional[str] = None
+    accessed: Optional[str] = None
 
 
 class SkillResult(BaseModel):
@@ -136,9 +141,16 @@ class Skill:
     # Display names for enum parameter values, e.g. {"UBERON:0002107": "Liver"}.
     labels: Dict[str, str] = {}
     timeout: float = 30.0
+    # How criteria and the report name this skill's source, and its data release when it is fixed.
+    source_name: str = ""
+    source_version: Optional[str] = None
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         raise NotImplementedError
+
+    async def data_version(self, ctx: CaseContext, http: httpx.AsyncClient) -> Optional[str]:
+        """The release of the data this skill read; override to look it up (see _versions.py)."""
+        return self.source_version
 
     def ok(self, *evidence: Evidence) -> SkillResult:
         return SkillResult(skill=self.name, ok=True, evidence=list(evidence))

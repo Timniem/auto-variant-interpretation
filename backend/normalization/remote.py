@@ -10,10 +10,13 @@ remote services never decide the final representation.
 
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Iterable, List
+
+from request_log import timed
 
 from .chromosomes import canonical_chrom, is_primary_chrom
 from .models import NormalizationError
@@ -25,10 +28,36 @@ _VV_LOCI_KEYS = {"GRCh38": ("grch38", "hg38"), "GRCh37": ("grch37", "hg19")}
 _COMPLEMENT = str.maketrans("ACGTN", "TGCAN")
 
 
+RETRY_DELAYS = (1.0, 3.0)  # brief outages of VariantValidator and Ensembl are common
+
+
 def _get_json(url: str, timeout: float) -> Any:
+    """GET JSON; retries twice on 429/5xx, timeouts and dropped connections before giving up."""
     req = urllib.request.Request(url, headers={"Content-Type": "application/json", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.load(resp)
+    with timed("GET", url) as rec:
+        for n, delay in enumerate((*RETRY_DELAYS, None)):
+            rec["retries"] = n
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    rec["status"] = getattr(resp, "status", 200)
+                    rec["attempts"].append(str(rec["status"]))
+                    return json.load(resp)
+            except urllib.error.HTTPError as exc:
+                rec["status"] = exc.code
+                rec["attempts"].append(str(exc.code))
+                if exc.code not in (429, 500, 502, 503, 504) or delay is None:
+                    raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                rec["status"] = None
+                rec["attempts"].append(type(exc).__name__)
+                if delay is None:
+                    raise
+            time.sleep(delay)
+
+
+def _without_gene(description: str) -> str:
+    """NM_000321.3(RB1):c.2490-3C>G -> NM_000321.3:c.2490-3C>G (the mappers want the bare accession)."""
+    return re.sub(r"^([^:(\s]+)\([^)]*\)(?=:)", r"\1", description.strip())
 
 
 def _ensembl(build: str) -> str:
@@ -68,13 +97,18 @@ def resolve_rsid(rsid: str, build: str, timeout: float = 20.0) -> List[VcfLike]:
 
 
 def resolve_transcript_hgvs(description: str, build: str, timeout: float = 60.0) -> List[VcfLike]:
+    bare = _without_gene(description)
     try:
-        return _variant_validator(description, build, build, timeout)
+        return _variant_validator(bare, build, build, timeout)
     except _Unreachable as exc:
         try:
-            return _variant_recoder(description, build, timeout)
+            return _variant_recoder(bare, build, timeout)
         except _Unreachable as exc2:
-            raise NormalizationError(f"No HGVS mapper reachable ({exc}; {exc2}).")
+            raise NormalizationError(f"No HGVS mapper reachable ({exc}; {exc2}). Try again later.")
+        except NormalizationError as exc2:
+            # Say that the main mapper was down, so a recoder miss is not read as "this variant does not exist".
+            raise NormalizationError(f"VariantValidator was unreachable ({exc}), and the fallback failed: {exc2} "
+                                     "Try again later, or enter the variant as chrom-pos-ref-alt.")
 
 
 class _Unreachable(Exception):
@@ -149,13 +183,17 @@ def _variant_recoder(description: str, build: str, timeout: float) -> List[VcfLi
         raise _Unreachable(f"Ensembl variant_recoder: {exc}")
 
     variants = []
+    if isinstance(data, dict) and data.get("error"):
+        raise NormalizationError(f"Ensembl variant_recoder could not map {description}: {data['error']}")
     for vcf_string in _find_values(data, "vcf_string"):
         chrom, pos, ref, alt = vcf_string.split("-", 3)
         chrom = canonical_chrom(chrom)
         if is_primary_chrom(chrom):
             variants.append(VcfLike(chrom, int(pos), ref, alt))
     if not variants:
-        raise NormalizationError(f"Ensembl could not map {description} to {build}.")
+        notes = [str(w) for w in _find_values(data, "warnings")]
+        raise NormalizationError(f"Ensembl variant_recoder could not map {description} to {build}"
+                                 + (f": {notes[0]}" if notes else "."))
     return variants
 
 

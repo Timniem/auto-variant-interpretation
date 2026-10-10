@@ -10,19 +10,22 @@ import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import history
-import settings
-from agents.chain import load_chain, run_chain
+from request_log import describe_error
+from agents.chain import load_chain, rescore, run_chain
 from normalization import EnsemblReference, NormalizationError, NormalizedVariant, normalize
-from skills import CaseContext, registry
+from services import report
+from skills import CaseContext, SkillResult, registry
 
 router = APIRouter(tags=["jobs"])
 
 MAX_JOBS = 200
 MAX_VCF_BYTES = 50 * 1024 * 1024
+MAX_VCF_VARIANTS = 100  # the app is for interpreting a handful of variants in depth, not bulk prediction
+VCF_CONCURRENCY = 3  # variants scored at the same time (the public APIs rate-limit)
 
 
 class Job:
@@ -37,7 +40,9 @@ class Job:
         self.results: List[Dict[str, Any]] = []
         self.cases: Dict[str, CaseContext] = {}  # by variant_id, for toolbox runs
         self.tools: Dict[str, Dict[str, Any]] = {}  # toolbox results by variant, tool and arguments
+        self.prefetch: Dict[str, Dict[str, Dict[str, Any]]] = {}  # scoring tool results by variant and tool, failed ones too
         self._changed = asyncio.Condition()
+        self.task: Optional["asyncio.Task[None]"] = None  # the running interpretation, so it can be cancelled
 
     async def emit(self, type_: str, data: Optional[Dict[str, Any]] = None) -> None:
         async with self._changed:
@@ -52,7 +57,7 @@ class Job:
     def save(self) -> None:
         """Write the finished job to the history, so it can be reopened later."""
         try:
-            history.save({**self.summary(), "input": self.input, "events": self.events, "tools": self.tools,
+            history.save({**self.summary(), "input": self.input, "events": self.events, "tools": self.tools, "prefetch": self.prefetch,
                           "cases": {vid: ctx.model_dump(mode="json") for vid, ctx in self.cases.items()}})
         except Exception:  # the history is a convenience; never fail the job over it
             pass
@@ -62,6 +67,7 @@ class Job:
         job = cls(record.get("kind", "variant"), record.get("chain", "default"), record.get("input") or "")
         job.id, job.status, job.created_at = record["id"], record.get("status", "done"), record.get("created_at", 0)
         job.events, job.results, job.tools = record.get("events", []), record.get("results", []), record.get("tools", {})
+        job.prefetch = record.get("prefetch", {})
         for vid, ctx in (record.get("cases") or {}).items():
             try:
                 job.cases[vid] = CaseContext.model_validate(ctx)
@@ -94,8 +100,9 @@ def _new_job(kind: str, chain: str, input: str = "") -> Job:
         load_chain(chain)
     except KeyError as exc:
         raise HTTPException(404, str(exc))
-    if len(_jobs) >= MAX_JOBS:
-        oldest = min(_jobs.values(), key=lambda j: j.created_at)
+    finished = [j for j in _jobs.values() if j.status != "running"]
+    if len(_jobs) >= MAX_JOBS and finished:  # never drop a job that is still running
+        oldest = min(finished, key=lambda j: j.created_at)
         _jobs.pop(oldest.id, None)
     job = Job(kind, chain, input)
     _jobs[job.id] = job
@@ -119,19 +126,44 @@ def _variant_event(v: NormalizedVariant) -> Dict[str, Any]:
     return {**v.model_dump(), "variant_id": v.variant_id, "build_variant_id": v.build_variant_id}
 
 
+def _keep(job: Job, variant_id: str, result: SkillResult) -> None:
+    """Store a scoring tool's result: for rerunning failed tools, and (same key as a toolbox run with
+    default arguments) so the toolbox shows it without calling the tool again."""
+    data = result.model_dump(mode="json")
+    job.prefetch.setdefault(variant_id, {})[result.skill] = data
+    if result.ok and registry.get(result.skill).toolbox:
+        job.tools[f"{variant_id}|{result.skill}|{{}}"] = data
+
+
 async def _interpret(job: Job, variants: List[NormalizedVariant], hpo_terms: List[str]) -> None:
+    """Score each variant; a VCF's variants a few at a time. One variant failing does not stop the others."""
     chain = load_chain(job.chain)
-    for i, variant in enumerate(variants):
-        await job.emit("variant_started", {"index": i, "total": len(variants), "variant_id": variant.variant_id})
+    limit = asyncio.Semaphore(VCF_CONCURRENCY if len(variants) > 1 else 1)
 
-        async def emit(type_: str, data: Dict[str, Any], _vid: str = variant.variant_id) -> None:
-            await job.emit(type_, {"variant_id": _vid, **data})
+    async def one(i: int, variant: NormalizedVariant) -> None:
+        async with limit:
+            await job.emit("variant_started", {"index": i, "total": len(variants), "variant_id": variant.variant_id})
 
-        ctx = CaseContext(variant=variant, hpo_terms=hpo_terms)
-        job.cases[variant.variant_id] = ctx
-        result = await run_chain(chain, ctx, emit)
-        job.results.append(result)
-        await job.emit("variant_result", {"variant_id": variant.variant_id, "result": result})
+            async def emit(type_: str, data: Dict[str, Any], _vid: str = variant.variant_id) -> None:
+                await job.emit(type_, {"variant_id": _vid, **data})
+
+            ctx = CaseContext(variant=variant, hpo_terms=hpo_terms)
+            job.cases[variant.variant_id] = ctx
+
+            def keep(skill_result: SkillResult, _vid: str = variant.variant_id) -> None:
+                _keep(job, _vid, skill_result)
+
+            try:
+                result = await run_chain(chain, ctx, emit, keep)
+            except Exception as exc:
+                if len(variants) == 1:
+                    raise
+                await job.emit("variant_error", {"variant_id": variant.variant_id, "error": describe_error(exc)})
+                return
+            job.results.append(result)
+            await job.emit("variant_result", {"variant_id": variant.variant_id, "result": result})
+
+    await asyncio.gather(*(one(i, v) for i, v in enumerate(variants)))
 
 
 async def _run_single(job: Job, text: str, build: Optional[str], hpo_terms: List[str]) -> None:
@@ -147,7 +179,7 @@ async def _run_single(job: Job, text: str, build: Optional[str], hpo_terms: List
         await _interpret(job, variants, hpo_terms)
         await job.finish("done")
     except Exception as exc:
-        await job.emit("job_error", {"error": f"{exc.__class__.__name__}: {exc}"})
+        await job.emit("job_error", {"error": describe_error(exc)})
         await job.finish("error")
 
 
@@ -163,7 +195,7 @@ def vcf_build(header_lines: List[str]) -> Optional[str]:
     return None
 
 
-async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[str], max_for_agents: int) -> None:
+async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[str], limit: int = MAX_VCF_VARIANTS) -> None:
     try:
         text = (gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw).decode("utf-8", errors="replace")
         lines = text.splitlines()
@@ -172,32 +204,52 @@ async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[s
         build = build or vcf_build(header) or "GRCh38"
         await job.emit("vcf_parsed", {"records": len(records), "build": build})
 
-        # One reference object per build, so Ensembl lookups are cached across records.
-        reference = EnsemblReference("GRCh38")
+        # Read records until `limit` variants are collected: records that cannot be read and
+        # repeats of a variant already taken do not count towards the limit.
+        reference = EnsemblReference("GRCh38")  # one per build, so Ensembl lookups are cached across records
         source_reference = EnsemblReference(build) if build != "GRCh38" else None
         variants: List[NormalizedVariant] = []
+        seen: set = set()
+        unreadable = duplicates = used_records = 0
         for i, record in enumerate(records):
+            if len(variants) >= limit:
+                break
+            used_records = i + 1
             fields = record.split("\t")
             if len(fields) < 5:
+                unreadable += 1
                 await job.emit("normalization_error", {"line": i + 1, "input": record[:200], "error": "fewer than 5 columns"})
                 continue
             line = "\t".join(fields[:5])
             try:
                 normalized = await asyncio.to_thread(normalize, line, build=build, reference=reference, source_reference=source_reference)
             except NormalizationError as exc:
+                unreadable += 1
                 await job.emit("normalization_error", {"line": i + 1, "input": line, "error": str(exc)})
                 continue
-            variants.extend(normalized)
-            await job.emit("normalized", {"input": line, "line": i + 1, "variants": [_variant_event(v) for v in normalized],
-                                          "progress": (i + 1) / len(records)})
+            new = [v for v in normalized if v.variant_id not in seen][:limit - len(variants)]
+            duplicates += len(normalized) - len([v for v in normalized if v.variant_id not in seen])
+            seen.update(v.variant_id for v in new)
+            variants.extend(new)
+            if new:
+                await job.emit("normalized", {"input": line, "line": i + 1, "variants": [_variant_event(v) for v in new],
+                                              "progress": (i + 1) / len(records)})
 
-        if len(variants) > max_for_agents:
-            await job.emit("notice", {"message": f"{len(variants)} variants normalized; interpreting the first {max_for_agents}. "
-                                                 "Raise the limit in Settings, or filter the VCF first."})
-        await _interpret(job, variants[:max_for_agents], hpo_terms)
+        notes = []
+        if used_records < len(records):
+            notes.append(f"The VCF has {len(records)} variants; only the first {limit} are interpreted. This app interprets "
+                         "variants in depth and is not made for bulk prediction: filter the VCF to the variants you want to look at.")
+        if unreadable:
+            notes.append(f"{unreadable} record{'s' if unreadable > 1 else ''} could not be read and {'were' if unreadable > 1 else 'was'} "
+                         "skipped (see Steps).")
+        if duplicates:
+            notes.append(f"{duplicates} repeated variant{'s' if duplicates > 1 else ''} interpreted once.")
+        for note in notes:
+            await job.emit("notice", {"message": note})
+        await _interpret(job, variants, hpo_terms)
         await job.finish("done")
     except Exception as exc:
-        await job.emit("job_error", {"error": f"{exc.__class__.__name__}: {exc}"})
+        await job.emit("job_error", {"error": describe_error(exc)})
         await job.finish("error")
 
 
@@ -219,7 +271,7 @@ async def create_job(req: JobRequest) -> Dict[str, str]:
     if not req.variant.strip():
         raise HTTPException(422, "variant is empty")
     job = _new_job("variant", req.chain, req.variant.strip())
-    asyncio.create_task(_run_single(job, req.variant.strip(), req.build or None, _hpo_list(req.hpo_terms)))
+    job.task = asyncio.create_task(_run_single(job, req.variant.strip(), req.build or None, _hpo_list(req.hpo_terms)))
     return {"job_id": job.id}
 
 
@@ -230,8 +282,8 @@ async def create_vcf_job(file: UploadFile = File(...), build: str = Form(""), hp
     if len(raw) > MAX_VCF_BYTES:
         raise HTTPException(413, "VCF larger than 50 MB; filter it first")
     job = _new_job("vcf", chain, file.filename or "VCF")
-    limit = max_variants or settings.load()["max_vcf_variants_for_agents"]
-    asyncio.create_task(_run_vcf(job, raw, build or None, _hpo_list(hpo_terms), int(limit)))
+    limit = min(max_variants or MAX_VCF_VARIANTS, MAX_VCF_VARIANTS)
+    job.task = asyncio.create_task(_run_vcf(job, raw, build or None, _hpo_list(hpo_terms), int(limit)))
     return {"job_id": job.id}
 
 
@@ -241,11 +293,105 @@ async def get_job(job_id: str) -> Dict[str, Any]:
     return {**job.summary(), "events": job.events}
 
 
+async def _cancel(job: Job) -> None:
+    """Stop a running job. What it finished is kept in the history; a job with no result yet is dropped."""
+    if job.status != "running":
+        return
+    if job.task and not job.task.done():
+        job.task.cancel()
+        await asyncio.wait([job.task], timeout=5)
+    if job.status != "running":  # it finished on its own meanwhile
+        return
+    job.status = "cancelled"
+    await job.emit("job_finished", {"status": "cancelled"})
+    if job.results:
+        job.save()
+    else:
+        _jobs.pop(job.id, None)
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str) -> Dict[str, str]:
+    job = _get_job(job_id)
+    await _cancel(job)
+    return {"status": job.status}
+
+
+class RerunRequest(BaseModel):
+    skills: List[str] = Field(default_factory=list)  # empty: every tool that failed
+
+
+@router.post("/jobs/{job_id}/variants/{variant_id}/rerun")
+async def rerun_failed(job_id: str, variant_id: str, req: RerunRequest) -> Dict[str, Any]:
+    """Run failed scoring tools again (e.g. after an Ensembl outage) and rescore the variant.
+    Tools a rerun tool needs that also failed are rerun first. The papers and the model's review stay as they were."""
+    job = _get_job(job_id)
+    ctx, stored = job.cases.get(variant_id), job.prefetch.get(variant_id)
+    index = next((i for i, r in enumerate(job.results) if (r.get("variant") or {}).get("variant_id") == variant_id), None)
+    if ctx is None or index is None:
+        raise HTTPException(404, f"variant {variant_id} has no result in this job")
+    if not stored:
+        raise HTTPException(409, "this job was saved before reruns were possible; run the variant again")
+    order = load_chain(job.chain).prefetch
+    failed = {name for name, r in stored.items() if not r.get("ok")}
+    wanted = (set(req.skills) & failed) if req.skills else set(failed)
+    if not wanted:
+        raise HTTPException(409, "no failed tool to rerun")
+    grown = True
+    while grown:  # include failed tools a wanted tool depends on, and failed tools that depend on a wanted one
+        related = {d for n in wanted for d in [*registry.get(n).needs, *registry.get(n).wants]}
+        related |= {f for f in failed if set(registry.get(f).needs) & wanted}
+        grown = bool((related & failed) - wanted)
+        wanted |= related & failed
+
+    rerun = []
+    for name in order:
+        # A tool skipped the first time because a failed one left it without input (no gene without
+        # VEP) runs now if it applies.
+        skipped = name not in stored and registry.is_available(name) and not registry.not_applicable(registry.get(name), ctx)
+        if name not in wanted and not skipped:
+            continue
+        result = await registry.run(name, ctx)
+        _keep(job, variant_id, result)
+        rerun.append({"skill": name, "ok": result.ok, "error": result.error})
+    results = [SkillResult.model_validate(stored[n]) for n in order if n in stored and stored[n].get("ok")]
+    still = [{"skill": n, "error": stored[n].get("error")} for n in order if n in stored and not stored[n].get("ok")]
+    new = rescore(ctx, results, job.results[index], still)
+    job.results[index] = new
+
+    event = {"variant_id": variant_id, "result": new, "rerun": rerun}
+    if job.status == "running":
+        await job.emit("variant_rescored", event)
+    else:
+        # Before the job_finished event, so reopening the job replays the rescored result.
+        at = max((i for i, e in enumerate(job.events) if e.get("type") == "job_finished"), default=len(job.events))
+        job.events.insert(at, {"seq": at, "type": "variant_rescored", "time": time.time(), **event})
+        for i, e in enumerate(job.events):
+            e["seq"] = i
+        job.save()
+    return event
+
+
 @router.get("/jobs/{job_id}/events")
 async def job_events(job_id: str) -> StreamingResponse:
     job = _get_job(job_id)
     return StreamingResponse(job.stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/jobs/{job_id}/variants/{variant_id}/report", response_class=HTMLResponse)
+async def variant_report(job_id: str, variant_id: str, rule_set: Optional[str] = None, download: bool = False) -> HTMLResponse:
+    """A standalone, interactive HTML report of one variant's result (print it to get a PDF)."""
+    job = _get_job(job_id)
+    result = next((r for r in job.results if (r.get("variant") or {}).get("variant_id") == variant_id), None)
+    if result is None:
+        raise HTTPException(404, "no result for this variant yet")
+    page = report.render(result, job.summary(), rule_set)
+    headers = {}
+    if download:
+        gene = (result.get("annotations") or {}).get("gene") or "variant"
+        headers["Content-Disposition"] = f'attachment; filename="{re.sub(r"[^A-Za-z0-9._-]+", "_", f"{gene}_{variant_id}")}_report.html"'
+    return HTMLResponse(page, headers=headers)
 
 
 @router.get("/jobs/{job_id}/tools")
@@ -285,12 +431,22 @@ async def run_tool(job_id: str, name: str, req: ToolRequest) -> Dict[str, Any]:
 
 @router.get("/history")
 async def get_history() -> List[Dict[str, Any]]:
-    """Saved jobs, newest first: input, time and each variant's gene and class."""
-    return await asyncio.to_thread(history.listing)
+    """Jobs still running, then saved jobs, newest first: input, time and each variant's gene and class."""
+    saved = await asyncio.to_thread(history.listing)
+    running = [history.entry(j.summary()) for j in _jobs.values() if j.status == "running"]
+    ids = {e["id"] for e in running}
+    entries = sorted(running, key=lambda e: e["created_at"], reverse=True) + [e for e in saved if e["id"] not in ids]
+    return entries
 
 
 @router.delete("/history/{job_id}")
 async def delete_history(job_id: str) -> Dict[str, bool]:
+    job = _jobs.get(job_id)
+    if job and job.status == "running":  # removing a running job cancels it
+        await _cancel(job)
+        _jobs.pop(job_id, None)
+        history.delete(job_id)
+        return {"deleted": True}
     _jobs.pop(job_id, None)
     if not history.delete(job_id):
         raise HTTPException(404, "not in the history")

@@ -78,9 +78,9 @@ class EsmVariantScore(Skill):
                    f"({'below' if score <= DAMAGING else 'above'} the {DAMAGING} cut-off); "
                    f"it ranks {rank} of 19 substitutions here from most to least damaging, {tolerant} of 19 are above the cut-off, "
                    f"and ESM C gives the wildtype {NAMES[ref]} p = {p_wt:.2f}.")
-        bars = [{"label": aa, "value": round(v, 3), "highlight": aa == alt} for aa, v in ranked]
-        views = [View(kind="bars", title=f"{name} LLR of every substitution at {NAMES[ref]}{pos}",
-                      caption=f"log p(substitute) - log p({ref}) with residue {pos} masked; {alt} (this variant) highlighted. "
+        bars = biohub.llr_bars(ranked, ref, alt)
+        views = [View(kind="bars", title=f"{name} LLR of every amino acid at {NAMES[ref]}{pos}",
+                      caption=f"log p(substitute) - log p({ref}) with residue {pos} masked; {alt} (this variant) in orange, {ref} (the wildtype, LLR 0 by definition) in blue. "
                               f"Dashed line: {DAMAGING} (ESM1b cut-off, Brandes et al. 2023; a rough guide for ESM C).",
                       data={"items": bars, "y_label": "LLR", "threshold": DAMAGING})]
         scores = [Score(tool=name, name="LLR mutant vs wildtype", value=round(score, 3), display=f"{score:.2f}",

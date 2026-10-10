@@ -1,11 +1,15 @@
 import { useState, type ReactNode } from 'react'
+import { FileText } from 'lucide-react'
 import { Markdown } from './Markdown'
+import { Button } from './ui/button'
+import { Dismissible } from './Dismissible'
 import { shortSeq } from './utils'
 import { CollapseGroup, CollapsibleSection } from './Collapsible'
 import { Dots } from './Dots'
 import { InfoTip, Term } from './Explain'
 import { explain } from './glossary'
-import type { AcmgAssessment, ClinVarCall, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, NormalizedVariant, Score, VariantResult } from './api'
+import { reportUrl } from './api'
+import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, NormalizedVariant, Score, VariantResult } from './api'
 
 const CLASS_STYLE: Record<string, string> = {
   Pathogenic: 'bg-red-600 text-white',
@@ -62,13 +66,15 @@ function SeqText({ text, className = '' }: { text: string; className?: string })
         aria-expanded={open}
         className="whitespace-nowrap font-sans text-xs font-normal text-muted-foreground underline underline-offset-2 hover:text-foreground"
       >
-        {open ? 'Show less' : 'Show all nucleotides'}
+        {open ? 'Show less' : text.startsWith('p.') ? 'Show all amino acids' : 'Show all nucleotides'}
       </button>
     </>
   )
 }
 
-function VariantHeader({ v, gene, hgvsc, hgvsp }: { v: NormalizedVariant; gene?: string; hgvsc?: string; hgvsp?: string }) {
+function VariantHeader({ v, gene, hgvsc, hgvsp, ann }: {
+  v: NormalizedVariant; gene?: string; hgvsc?: string; hgvsp?: string; ann?: VariantResult['annotations']
+}) {
   const short = (x?: string) => x?.split(':').pop()
   return (
     <div className="space-y-1">
@@ -76,36 +82,68 @@ function VariantHeader({ v, gene, hgvsc, hgvsp }: { v: NormalizedVariant; gene?:
         <SeqText text={v.build_variant_id} />
       </div>
       {(gene || hgvsc) && (
-        <div className="text-sm">
-          <span className="font-medium italic">{gene}</span> {short(hgvsc)} {short(hgvsp)}
+        <div className="text-sm [overflow-wrap:anywhere]">
+          <span className="font-medium italic">{gene}</span>{' '}
+          {hgvsc && <SeqText text={short(hgvsc)!} />}{' '}
+          {hgvsp && <SeqText text={short(hgvsp)!} />}
         </div>
       )}
+      {ann?.transcript && hgvsc && <TranscriptLine ann={ann} />}
       <div className="text-xs text-muted-foreground">
         from <SeqText text={v.input} className="font-mono" />
         {v.lifted_from && <> · lifted from {v.lifted_from}</>}
         {!v.left_aligned && <> · not left-aligned (no reference available)</>}
       </div>
       {v.ref_matches_genome === false && (
-        <div className="text-xs text-destructive">REF does not match the reference genome; check the build.</div>
+        <Dismissible className="text-xs text-destructive">REF does not match the reference genome; check the build.</Dismissible>
       )}
       {v.warnings.map((w) => (
-        <div key={w} className="text-xs text-muted-foreground break-words" title={w !== shortSeq(w) ? w : undefined}>⚠ {shortSeq(w)}</div>
+        <Dismissible key={w} className="text-xs text-muted-foreground break-words">
+          <span title={w !== shortSeq(w) ? w : undefined}>⚠ {shortSeq(w)}</span>
+        </Dismissible>
       ))}
     </div>
   )
 }
 
-function ResultHeader({ r }: { r: VariantResult }) {
+// Which transcript the c. and p. notation is on: the MANE Select transcript (RefSeq and Ensembl
+// have the same sequence) when there is one, otherwise the transcript VEP picked and why.
+function TranscriptLine({ ann }: { ann: VariantResult['annotations'] }) {
+  const mane = ann.transcript_basis === 'MANE Select' || !!ann.mane_select
   return (
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <VariantHeader v={r.variant} gene={r.annotations.gene} hgvsc={r.annotations.hgvsc} hgvsp={r.annotations.hgvsp} />
+    <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      Reference transcript:{' '}
+      <span className="font-mono text-foreground">{ann.mane_select ? `${ann.mane_select} / ${ann.transcript}` : ann.transcript}</span>
+      {ann.protein_id && <> (protein <span className="font-mono">{ann.protein_id}</span>)</>}
+      {mane && ' · MANE Select'}
+      {!mane && ann.transcript_basis && (
+        <> · <span className="text-amber-700 dark:text-amber-400">{ann.transcript_basis}, not MANE Select</span></>
+      )}
+    </div>
+  )
+}
+
+// The class badge is always top right; the variant text wraps in the column beside it.
+function ResultHeader({ r, report }: { r: VariantResult; report?: string }) {
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
+      <div className="min-w-0">
+        <VariantHeader v={r.variant} gene={r.annotations.gene} hgvsc={r.annotations.hgvsc} hgvsp={r.annotations.hgvsp} ann={r.annotations} />
+      </div>
       {r.acmg && (
-        <div className="flex flex-col items-end gap-1">
-          <span className={`rounded-full px-3 py-1 text-sm font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>
+        <div className="flex max-w-[14rem] flex-col items-end gap-1 text-right">
+          <span className={`whitespace-nowrap rounded-full px-3 py-1 text-sm font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>
             {r.acmg.classification}
             <InfoTip inherit text={explain(r.acmg.classification)} label={`About ${r.acmg.classification}`} />
           </span>
           {r.acmg.clinvar && <ClinVarLine c={r.acmg.clinvar} />}
+          {r.acmg.lovd?.map((c) => <LovdLine key={c.instance} c={c} />)}
+          {report && (
+            <a href={report} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+              title="Interactive report with every criterion's sources; print it to save a PDF">
+              <FileText className="h-3.5 w-3.5" /> Report
+            </a>
+          )}
         </div>
       )}
     </div>
@@ -127,6 +165,59 @@ function ClinVarLine({ c }: { c: ClinVarCall }) {
       ClinVar: {c.classification} <span aria-label={`${c.stars} stars`}>{'★'.repeat(c.stars) || 'no stars'}</span>
       {differs && ' · differs, review the submissions'}
     </a>
+  )
+}
+
+// LOVD's entries for this exact variant: the clinical classifications submitted (or, when none were given, the
+// effect the curators concluded), with every entry on hover. Shown like ClinVar's call, not counted.
+function LovdLine({ c }: { c: LovdCall }) {
+  const classes = c.classifications ?? []
+  const effects = c.concluded.filter((e) => e.code !== 'notClassified')
+  const count = (n?: number) => (n && n > 1 ? ` ×${n}` : '')
+  const text = classes.length
+    ? classes.map((x) => `${x.label}${count(x.count)}`).join(', ')
+    : (effects.length ? `effect ${effects.map((e) => `${e.label.toLowerCase()}${count(e.count)}`).join(', ')}` : 'not classified')
+  const title = [`${c.instance}: ${c.entries} entr${c.entries === 1 ? 'y' : 'ies'}, reported ${c.times_reported} time(s)`,
+    ...c.records.map((r) => `${r.dna.join(', ')}: ${r.classification ? `${r.classification.raw}${r.classification.method ? ` (${r.classification.method})` : ''}` : 'no classification'}; `
+      + `effect concluded ${r.concluded.map((e) => e.short ?? e.label).join(', ') || '.'}, reported ${r.reported.map((e) => e.short ?? e.label).join(', ') || '.'}`
+      + `${r.owned_by.length ? ` · ${r.owned_by.join(', ')}` : ''}`),
+  ].join('\n')
+  return (
+    <a href={c.source?.url ?? undefined} target="_blank" rel="noreferrer" title={title}
+      className={`text-xs underline-offset-2 hover:underline ${c.consensus === 'conflicting' ? 'rounded bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'text-muted-foreground'}`}>
+      LOVD: {text} <span className="whitespace-nowrap">({c.entries} entr{c.entries === 1 ? 'y' : 'ies'})</span>
+      {c.consensus === 'conflicting' && ' · conflicting'}
+    </a>
+  )
+}
+
+const when = (iso?: string | null) => {
+  if (!iso) return ''
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+}
+
+// The records a criterion rests on; hover shows the data release and when it was accessed.
+function SourceLinks({ sources }: { sources: CriterionSource[] }) {
+  return (
+    <span className="flex flex-col gap-y-0.5 text-xs">
+      {sources.map((s, i) => {
+        const meta = [s.version, s.accessed && `accessed ${when(s.accessed)}`].filter(Boolean).join(' · ')
+        const tip = [s.title, meta].filter(Boolean).join('\n')
+        const day = s.accessed ? new Date(s.accessed).toLocaleDateString(undefined, { dateStyle: 'medium' }) : ''
+        return (
+          <span key={i} title={tip || undefined}>
+            {s.url ? (
+              <a href={s.url} target="_blank" rel="noreferrer"
+                className="text-sky-700 underline-offset-2 hover:underline dark:text-sky-400">{s.name} ↗</a>
+            ) : <span>{s.name}</span>}
+            {(s.version || day) && (
+              <span className="text-muted-foreground"> · {[s.version, day && `accessed ${day}`].filter(Boolean).join(', ')}</span>
+            )}
+          </span>
+        )
+      })}
+    </span>
   )
 }
 
@@ -152,7 +243,7 @@ function ScoreTable({ scores }: { scores: Score[] }) {
                 <div className="text-muted-foreground"><Term>{s.name}</Term></div>
                 {s.threshold && <div className="text-xs text-muted-foreground/80">{s.threshold}</div>}
               </td>
-              <td className="py-1.5 pr-3 font-mono text-xs">{s.display}</td>
+              <td className="py-1.5 pr-3 font-mono text-xs break-words" title={s.display !== shortSeq(s.display) ? s.display : undefined}>{shortSeq(s.display)}</td>
               <td className="py-1.5 pr-3"><Chip direction={s.direction}>{s.direction}</Chip></td>
               <td className="py-1.5 font-mono text-xs">{s.acmg ? <Term>{s.acmg}</Term> : '–'}</td>
             </tr>
@@ -171,7 +262,7 @@ function EvidenceList({ evidence }: { evidence: Evidence[] }) {
         <li key={i} className="flex gap-2">
           <span className="w-28 shrink-0 font-mono text-xs text-muted-foreground pt-0.5">{e.source}</span>
           <span className="min-w-0">
-            {e.summary.length > 400 ? `${e.summary.slice(0, 400)}…` : e.summary}{' '}
+            {shortSeq(e.summary.length > 400 ? `${e.summary.slice(0, 400)}…` : e.summary)}{' '}
             {e.links.slice(0, 2).map((l) => (
               <a key={l} href={l} target="_blank" rel="noreferrer" className="text-xs underline text-muted-foreground mr-1">
                 link
@@ -219,6 +310,14 @@ const ZONES: [string, number, number, string][] = [
   ['LP', 5.5, 9.5, 'bg-orange-500/70'],
   ['P', 9.5, SCALE_MAX, 'bg-red-600/70'],
 ]
+// The five classes as equal steps, for the rule sets that classify with the combining rules.
+const CLASS_STEPS: [string, string, string][] = [
+  ['B', 'Benign', 'bg-emerald-700/70'],
+  ['LB', 'Likely benign', 'bg-emerald-500/60'],
+  ['VUS', 'Uncertain significance', 'bg-zinc-400/50'],
+  ['LP', 'Likely pathogenic', 'bg-orange-500/70'],
+  ['P', 'Pathogenic', 'bg-red-600/70'],
+]
 const pct = (x: number) => ((Math.min(SCALE_MAX, Math.max(SCALE_MIN, x)) - SCALE_MIN) / (SCALE_MAX - SCALE_MIN)) * 100
 
 function criterionPoints(code: string, strength?: string | null) {
@@ -241,6 +340,10 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
   const total = criteria.reduce((sum, c) => sum + c.points, 0)
   const standAlone = criteria.some((c) => c.strength === 'stand_alone' && c.benign)
   const toward = (benign: boolean) => criteria.filter((c) => c.benign === benign).sort((a, b) => Math.abs(b.points) - Math.abs(a.points))
+  // Under the combining-rule sets the class does not come from the points, so the bar shows the class
+  // itself (five equal steps) and the points only as a side note; under ClinGen it is the points scale.
+  const table5 = !!r.acmg?.framework && r.acmg.framework !== 'clingen'
+  const step = r.acmg ? CLASS_STEPS.findIndex(([, cls]) => cls === r.acmg!.classification) : -1
 
   // One vote per tool: the first scored direction it gives.
   const tools: Record<Direction, string[]> = { pathogenic: [], benign: [], neutral: [] }
@@ -274,21 +377,48 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
               '10 or more pathogenic, 6 to 9 likely pathogenic, 0 to 5 uncertain, -1 to -6 likely benign, -7 or less benign. ' +
               (r.acmg?.framework === 'clingen'
                 ? 'The class badge follows these points. '
-                : 'The class badge uses the ACMG/AMP 2015 combining rules (Table 5), which usually agree. ') +
+                : 'With this rule set the class comes from the ACMG/AMP 2015 combining rules (Table 5) instead, so the bar ' +
+                  'shows that class and the points are given for comparison; the two can differ (e.g. PVS1 + PM2 moderate ' +
+                  'is likely pathogenic by the rules but 10 points). ') +
               'Below, the evidence by category: each ' +
               'category gives at most one criterion however many tools feed it (ACMG 2015: computational evidence is used only once).'}
           />
         </span>
-        {r.acmg && (
+        {r.acmg && !table5 && (
           <span className="text-sm">
             <span className="text-2xl font-semibold tabular-nums">{total > 0 ? `+${total}` : total}</span>
-            <span className="ml-1.5 text-muted-foreground">points, {pointsClass(total, standAlone).toLowerCase()} range</span>
+            <span className="ml-1.5 text-muted-foreground">points, {(r.acmg.classification || pointsClass(total, standAlone)).toLowerCase()} range</span>
+          </span>
+        )}
+        {r.acmg && table5 && (
+          <span className="text-sm text-muted-foreground">
+            <span className="font-medium text-foreground">{r.acmg.classification}</span> by the ACMG 2015 combining rules
+            <span className="ml-1.5 text-xs">({total > 0 ? `+${total}` : total} on the ClinGen points scale)</span>
           </span>
         )}
       </div>
 
       {r.acmg ? (
         <>
+          {table5 ? (
+          <div className="space-y-1" aria-hidden>
+            <div className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full">
+              {CLASS_STEPS.map(([label, , color]) => (
+                <div key={label} className={`h-full flex-1 ${color}`} />
+              ))}
+            </div>
+            <div className="relative h-3">
+              {step >= 0 && (
+                <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card"
+                  style={{ left: `${(step + 0.5) * 20}%` }} />
+              )}
+              {CLASS_STEPS.map(([label], i) => (
+                <span key={label} className={`absolute -translate-x-1/2 text-[10px] ${i === step ? 'font-medium text-foreground' : 'text-muted-foreground'}`}
+                  style={{ left: `${(i + 0.5) * 20}%` }}>{label}</span>
+              ))}
+            </div>
+          </div>
+          ) : (
           <div className="space-y-1" aria-hidden>
             <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-muted">
               {ZONES.map(([label, lo, hi, color]) => (
@@ -304,6 +434,7 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
               <span className="absolute -translate-x-1/2 text-[10px] text-muted-foreground" style={{ left: `${pct(0)}%` }}>0</span>
             </div>
           </div>
+          )}
           <div className="grid gap-x-3 gap-y-1.5 text-sm sm:grid-cols-[9rem_1fr]">
             <span className="text-muted-foreground">Towards pathogenic</span>
             <div className="flex flex-wrap gap-1">{chips(toward(false))}</div>
@@ -429,6 +560,7 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
               {c.departure && (
                 <span className="block text-xs text-amber-700 dark:text-amber-400">Departs from the guideline: {c.departure}</span>
               )}
+              {!!c.sources?.length && <SourceLinks sources={c.sources} />}
             </span>
           </li>
         ))}
@@ -442,49 +574,262 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
 
 // Score tab: the verdict and everything behind it. The class, every tool's raw
 // score against its threshold, what the papers say, what the model concluded,
-// the report, and (collapsed) every step the job took.
-export function ScoreView({ results, pending, events, ruleSet }: {
+// the report, and (collapsed) every step the job took. A VCF first shows a ranked
+// list; clicking a variant opens its full result.
+export function ScoreView({ results, pending, events, ruleSet, selected, onSelect, onRerun, jobId }: {
   results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[]; ruleSet: RuleSet
+  selected: string | null; onSelect: (variantId: string | null) => void; onRerun?: Rerun; jobId?: string | null
 }) {
   // Show the assessment for the rule set picked in the sidebar (older saved jobs only have the default one).
   const shown = results.map((r) => ({ ...r, acmg: r.acmg_by_framework?.[ruleSet] ?? r.acmg }))
+  const bulk = events.some((e) => e.type === 'vcf_parsed') || pending.length > 1
+  const open = bulk ? shown.find((r) => r.variant.variant_id === selected) : undefined
+  const notices = events.filter((e) => e.type === 'notice')
   return (
     <div className="space-y-4">
-      {shown.length > 0 && <CollapseGroup label="score sections">{shown.map((r) => (
-        <section key={r.variant.build_variant_id} className="rounded-xl border bg-card p-4 space-y-5">
-          <ResultHeader r={r} />
-          <EvidenceSummary r={r} />
-          <Section title="Scores">
-            <ScoreTable scores={r.scores} />
-          </Section>
-          <Section title="ACMG criteria">
-            <AcmgCriteria r={r} />
-          </Section>
-          <Section title="Literature">
-            <LiteratureList papers={r.literature} summary={r.literature_summary} />
-          </Section>
-          {r.report && (
-            <Section title="Report">
-              <Markdown text={r.report} />
-            </Section>
-          )}
-          <details>
-            <summary className="cursor-pointer text-sm font-medium">All evidence ({r.evidence.length})</summary>
-            <div className="mt-2"><EvidenceList evidence={r.evidence} /></div>
-          </details>
-          {r.errors.map((e) => (
-            <p key={e} className="text-xs text-destructive">{e}</p>
-          ))}
-        </section>
-      ))}</CollapseGroup>}
-      <Pending results={results} pending={pending} />
-      {events.length > 0 && (
-        <details className="rounded-xl border p-4" open={!results.length}>
+      {bulk && !open && notices.map((e, i) => (
+        <Dismissible key={i} role="alert" className="rounded-md bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          {e.message as string}
+        </Dismissible>
+      ))}
+      {bulk && open && (
+        <button type="button" onClick={() => onSelect(null)} className="text-sm text-muted-foreground hover:text-foreground">
+          ← All variants ({pending.length || results.length})
+        </button>
+      )}
+      {bulk && !open && <VariantList results={shown} pending={pending} events={events} onOpen={onSelect} ruleSet={ruleSet} />}
+      {(bulk ? (open ? [open] : []) : shown).length > 0 && (
+        <CollapseGroup label="score sections">{(bulk ? (open ? [open] : []) : shown).map((r) => (
+          <VariantSection key={r.variant.build_variant_id} r={r} onRerun={onRerun}
+            report={jobId ? reportUrl(jobId, r.variant.variant_id, ruleSet) : undefined} />
+        ))}</CollapseGroup>
+      )}
+      {!bulk && <Pending results={results} pending={pending} />}
+      {events.length > 0 && !open && (
+        <details className="rounded-xl border p-4" open={!results.length && !bulk}>
           <summary className="cursor-pointer text-sm font-medium">Steps ({events.length})</summary>
           <div className="mt-3"><StepList events={events} /></div>
         </details>
       )}
     </div>
+  )
+}
+
+const TOOL_LABEL: Record<string, string> = {
+  ensembl_vep: 'Ensembl VEP', gnomad: 'gnomAD', clinvar: 'ClinVar', alphagenome_avi: 'AlphaGenome', gene_context: 'Gene context',
+  pvs1_helper: 'PVS1 helper', mavedb_functional: 'MaveDB', pubmed_literature: 'PubMed', lovd: 'LOVD',
+}
+const toolLabel = (name: string) => TOOL_LABEL[name] ?? name.replace(/_/g, ' ')
+
+export type Rerun = (variantId: string, skills?: string[]) => Promise<void>
+
+// Scoring tools that failed (often a public service briefly down), each with a rerun; the
+// variant is rescored with what comes back.
+function FailedTools({ r, onRerun }: { r: VariantResult; onRerun?: Rerun }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const failed = r.failed_tools ?? []
+  if (!failed.length) return null
+  const run = async (key: string, skills?: string[]) => {
+    if (!onRerun) return
+    setBusy(key)
+    setError('')
+    try {
+      await onRerun(r.variant.variant_id, skills)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <Dismissible role="alert" className="space-y-1.5 rounded-md bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium">
+          {failed.length === 1 ? 'One tool' : `${failed.length} tools`} failed, so the class may miss evidence.
+        </span>
+        {onRerun && failed.length > 1 && (
+          <Button size="sm" variant="outline" className="h-7 bg-transparent px-2" disabled={!!busy} onClick={() => run('all')}>
+            {busy === 'all' ? <>Rerunning<Dots /></> : 'Rerun all'}
+          </Button>
+        )}
+      </div>
+      <ul className="space-y-1">
+        {failed.map((f) => (
+          <li key={f.skill} className="flex items-start justify-between gap-2">
+            <span className="min-w-0 break-words text-xs">
+              <span className="font-medium">{toolLabel(f.skill)}</span>{f.error ? `: ${f.error}` : ''}
+            </span>
+            {onRerun && (
+              <Button size="sm" variant="ghost" className="h-6 shrink-0 px-2 text-xs" disabled={!!busy} onClick={() => run(f.skill, [f.skill])}>
+                {busy === f.skill ? <>Rerunning<Dots /></> : 'Rerun'}
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {error && <p className="text-xs text-destructive">{error}</p>}
+    </Dismissible>
+  )
+}
+
+function VariantSection({ r, onRerun, report }: { r: VariantResult; onRerun?: Rerun; report?: string }) {
+  return (
+    <section className="min-w-0 break-words rounded-xl border bg-card p-4 space-y-5">
+      <ResultHeader r={r} report={report} />
+      <FailedTools r={r} onRerun={onRerun} />
+      <EvidenceSummary r={r} />
+      <Section title="Scores">
+        <ScoreTable scores={r.scores} />
+      </Section>
+      <Section title="ACMG criteria">
+        <AcmgCriteria r={r} />
+      </Section>
+      <Section title="Literature">
+        <LiteratureList papers={r.literature} summary={r.literature_summary} />
+      </Section>
+      {r.report && (
+        <Section title="Report">
+          <Markdown text={r.report} />
+        </Section>
+      )}
+      <details>
+        <summary className="cursor-pointer text-sm font-medium">All evidence ({r.evidence.length})</summary>
+        <div className="mt-2"><EvidenceList evidence={r.evidence} /></div>
+      </details>
+      {r.errors.map((e) => (
+        <Dismissible key={e} className="text-xs text-destructive">{e}</Dismissible>
+      ))}
+    </section>
+  )
+}
+
+const CLASS_RANK = ['Pathogenic', 'Likely pathogenic', 'Uncertain significance', 'Likely benign', 'Benign']
+const CLASS_SHORT: Record<string, string> = {
+  Pathogenic: 'P', 'Likely pathogenic': 'LP', 'Uncertain significance': 'VUS', 'Likely benign': 'LB', Benign: 'B',
+}
+
+function resultPoints(r: VariantResult): number {
+  if (typeof r.acmg?.points === 'number') return r.acmg.points
+  return (r.acmg?.criteria ?? []).reduce((sum, c) => sum + criterionPoints(c.code, c.strength).points, 0)
+}
+
+// A VCF's variants, most pathogenic first: by class, then by ClinGen points. Failed and
+// still-running variants follow.
+// What decided the class, for the list: the ClinGen points (BA1 overrides them), or under the combining-rule
+// sets the criteria met, since there the class does not follow from points.
+function ClassBasis({ r, ruleSet }: { r: VariantResult; ruleSet: RuleSet }) {
+  if (!r.acmg) return <span className="text-muted-foreground">–</span>
+  const criteria = r.acmg.criteria ?? []
+  if (ruleSet === 'clingen') {
+    if (criteria.some((c) => c.code === 'BA1')) return <span title="BA1 (stand-alone benign) gives Benign whatever the points">BA1</span>
+    const pts = resultPoints(r)
+    return <span title={`${pts} points: ≥10 P, 6 to 9 LP, 0 to 5 VUS, −1 to −6 LB, ≤ −7 B`}>{pts > 0 ? `+${pts}` : pts}</span>
+  }
+  const short = (c: { code: string; strength?: string | null }) => {
+    const p = criterionPoints(c.code, c.strength)
+    const def = criterionPoints(c.code).strength
+    return p.strength === def ? c.code : `${c.code}_${STRENGTH_SHORT[p.strength] ?? p.strength}`
+  }
+  return criteria.length
+    ? <span className="whitespace-normal font-sans text-xs">{criteria.map(short).join(' ')}</span>
+    : <span className="font-sans text-xs text-muted-foreground">none</span>
+}
+const STRENGTH_SHORT: Record<string, string> = { supporting: 'P', moderate: 'M', strong: 'S', very_strong: 'VS', stand_alone: 'A' }
+
+function VariantList({ results, pending, events, onOpen, ruleSet }: {
+  results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[]; onOpen: (variantId: string) => void; ruleSet: RuleSet
+}) {
+  const rank = (r: VariantResult) => {
+    const i = CLASS_RANK.indexOf(r.acmg?.classification ?? '')
+    return i < 0 ? CLASS_RANK.length : i
+  }
+  const ranked = [...results].sort((a, b) => rank(a) - rank(b) || resultPoints(b) - resultPoints(a))
+  const done = new Set(results.map((r) => r.variant.variant_id))
+  const failed = new Map(events.filter((e) => e.type === 'variant_error').map((e) => [e.variant_id as string, e.error as string]))
+  const waiting = pending.filter((v) => !done.has(v.variant_id))
+  const started = new Set(events.filter((e) => e.type === 'variant_started').map((e) => e.variant_id as string))
+  const finished = events.some((e) => e.type === 'job_finished')
+  const counts = CLASS_RANK.map((c) => [c, results.filter((r) => r.acmg?.classification === c).length] as const).filter(([, n]) => n)
+  return (
+    <section className="rounded-xl border bg-card" aria-label="Variants">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b px-4 py-3">
+        <h3 className="text-sm font-medium">
+          {results.length} of {pending.length || results.length} variants interpreted
+        </h3>
+        <span className="flex flex-wrap gap-1.5 text-xs">
+          {counts.map(([c, n]) => (
+            <span key={c} className={`rounded-full px-2 py-0.5 ${CLASS_STYLE[c] ?? 'border'}`}>{CLASS_SHORT[c]} {n}</span>
+          ))}
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="text-left text-xs text-muted-foreground">
+            <tr>
+              <th className="px-4 py-2 font-normal">#</th>
+              <th className="px-2 py-2 font-normal">Variant</th>
+              <th className="px-2 py-2 font-normal">Class</th>
+              <th className="px-2 py-2 text-right font-normal">{ruleSet === 'clingen' ? 'Points' : 'Criteria'}</th>
+              <th className="px-4 py-2 font-normal">ClinVar</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ranked.map((r, i) => {
+              const change = (r.annotations.hgvsp || r.annotations.hgvsc)?.split(':').pop()
+              return (
+                <tr key={r.variant.variant_id} onClick={() => onOpen(r.variant.variant_id)}
+                  className="cursor-pointer border-t hover:bg-accent/50">
+                  <td className="px-4 py-2 tabular-nums text-muted-foreground">{i + 1}</td>
+                  <td className="max-w-[22rem] px-2 py-2">
+                    <button type="button" className="block max-w-full truncate text-left font-medium hover:underline"
+                      onClick={(e) => { e.stopPropagation(); onOpen(r.variant.variant_id) }}
+                      title={[r.annotations.gene, change].filter(Boolean).join(' ')}>
+                      {r.annotations.gene ? `${r.annotations.gene} ${shortSeq(change ?? '')}` : shortSeq(r.variant.build_variant_id)}
+                    </button>
+                    <span className="block truncate font-mono text-xs text-muted-foreground" title={r.variant.build_variant_id}>
+                      {shortSeq(r.variant.build_variant_id)}
+                    </span>
+                  </td>
+                  <td className="px-2 py-2">
+                    {r.acmg
+                      ? <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>{r.acmg.classification}</span>
+                      : <span className="text-xs text-muted-foreground">–</span>}
+                    {!!r.failed_tools?.length && (
+                      <span className="ml-1.5 whitespace-nowrap text-xs text-amber-700 dark:text-amber-400"
+                        title={`Failed: ${r.failed_tools.map((f) => toolLabel(f.skill)).join(', ')}`}>
+                        ⚠ {r.failed_tools.length} failed
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-2 py-2 text-right font-mono tabular-nums"><ClassBasis r={r} ruleSet={ruleSet} /></td>
+                  <td className="px-4 py-2 text-xs text-muted-foreground">
+                    {r.acmg?.clinvar
+                      ? <span className={r.acmg.clinvar.agreement === 'differs' ? 'text-amber-700 dark:text-amber-400' : ''}>
+                          {r.acmg.clinvar.classification} {'★'.repeat(r.acmg.clinvar.stars)}
+                        </span>
+                      : '–'}
+                  </td>
+                </tr>
+              )
+            })}
+            {waiting.map((v) => (
+              <tr key={v.variant_id} className="border-t text-muted-foreground">
+                <td className="px-4 py-2">–</td>
+                <td className="max-w-[22rem] px-2 py-2">
+                  <span className="block truncate font-mono text-xs" title={v.build_variant_id}>{shortSeq(v.build_variant_id)}</span>
+                </td>
+                <td className="px-2 py-2 text-xs" colSpan={4}>
+                  {failed.has(v.variant_id)
+                    ? <span className="text-destructive" title={failed.get(v.variant_id)}>Failed: {failed.get(v.variant_id)}</span>
+                    : finished ? 'Not interpreted' : started.has(v.variant_id) ? <>Scoring<Dots /></> : 'Waiting'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
   )
 }
 
@@ -529,8 +874,14 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
       return { title: `Done with ${shortSeq(e.variant_id as string)}` }
     case 'job_error':
       return { title: 'Job failed', detail: e.error as string, tone: 'error' }
+    case 'variant_rescored': {
+      const rerun = (e.rerun as { skill: string; ok: boolean }[]) ?? []
+      return { title: `Reran ${rerun.map((x) => `${toolLabel(x.skill)} (${x.ok ? 'ok' : 'failed'})`).join(', ')}` }
+    }
+    case 'variant_error':
+      return { title: `Variant failed: ${e.variant_id as string}`, detail: e.error as string, tone: 'error' }
     case 'job_finished':
-      return { title: `Job ${e.status as string}` }
+      return { title: e.status === 'cancelled' ? 'Scoring cancelled' : `Job ${e.status as string}` }
     default:
       return { title: e.type }
   }

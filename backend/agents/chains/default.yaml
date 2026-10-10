@@ -12,7 +12,7 @@
 #     output:  a structured output name from agents/outputs.py, or omit for text.
 name: default
 description: Gather evidence, apply ACMG/AMP criteria by rules, summarise the literature.
-prefetch: [ensembl_vep, gnomad, clinvar, alphagenome_avi, gene_context, pvs1_helper, mavedb_functional, pubmed_literature]
+prefetch: [ensembl_vep, gnomad, clinvar, lovd, alphagenome_avi, gene_context, pvs1_helper, mavedb_functional, pubmed_literature]
 agents:
   - name: literature
     title: Literature summary

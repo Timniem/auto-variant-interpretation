@@ -215,44 +215,75 @@ function ProteinMapView({ data }: { data: ProteinMap }) {
   )
 }
 
-// Vertical bars around zero (e.g. ESM LLR per substitution), one highlighted.
+// Vertical bars around zero (e.g. ESM LLR per amino acid): the variant in orange with its value above the
+// bar, the wildtype (the reference, usually 0) in blue with a marker on the zero line; a legend says which is which.
+const VARIANT = '#ea580c'
+const WILDTYPE = '#2563eb'
+
 function BarsView({ data }: { data: Bars }) {
-  const W = 640, H = 220, L = 44, R = 10, T = 10, B = 26
+  const W = 640, H = 240, L = 44, R = 10, T = 22, B = 26
   const values = [...data.items.map((i) => i.value), 0, ...(data.threshold !== undefined ? [data.threshold] : [])]
   const [lo, hi] = [Math.min(...values), Math.max(...values)]
   const pad = (hi - lo) * 0.06 || 1
   const sy = (v: number) => T + (1 - (v - (lo - pad)) / (hi - lo + 2 * pad)) * (H - T - B)
   const slot = (W - L - R) / Math.max(1, data.items.length)
+  const role = (item: Bars['items'][number]) => item.role ?? (item.highlight ? 'variant' : undefined)
+  const variant = data.items.find((i) => role(i) === 'variant')
+  const wildtype = data.items.find((i) => role(i) === 'wildtype')
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full text-muted-foreground" role="img" aria-label={data.y_label}>
-      {ticks(lo - pad, hi + pad).map((t) => (
-        <g key={t}>
-          <line x1={L} x2={W - R} y1={sy(t)} y2={sy(t)} stroke="currentColor" strokeOpacity={0.12} />
-          <text x={L - 6} y={sy(t) + 3} textAnchor="end" fontSize={10} fill="currentColor">{fmt(t, (hi - lo) / 4)}</text>
-        </g>
-      ))}
-      <line x1={L} x2={W - R} y1={sy(0)} y2={sy(0)} stroke="currentColor" strokeOpacity={0.5} />
-      {data.items.map((item, i) => {
-        const x = L + i * slot + slot * 0.15
-        const [y0, y1] = [sy(Math.max(0, item.value)), sy(Math.min(0, item.value))]
-        return (
-          <g key={item.label}>
-            <rect x={x} y={y0} width={slot * 0.7} height={Math.max(1, y1 - y0)} rx={1.5}
-              fill={item.highlight ? '#a1a1aa' : '#94a3b8'}>
-              <title>{`${item.label}: ${item.value}`}</title>
-            </rect>
-            <text x={x + slot * 0.35} y={H - 8} textAnchor="middle" fontSize={11}
-              fill={item.highlight ? '#a1a1aa' : 'currentColor'} fontWeight={item.highlight ? 700 : 400}>{item.label}</text>
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full text-muted-foreground" role="img" aria-label={data.y_label}>
+        {ticks(lo - pad, hi + pad).map((t) => (
+          <g key={t}>
+            <line x1={L} x2={W - R} y1={sy(t)} y2={sy(t)} stroke="currentColor" strokeOpacity={0.12} />
+            <text x={L - 6} y={sy(t) + 3} textAnchor="end" fontSize={10} fill="currentColor">{fmt(t, (hi - lo) / 4)}</text>
           </g>
-        )
-      })}
-      {data.threshold !== undefined && (
-        <line x1={L} x2={W - R} y1={sy(data.threshold)} y2={sy(data.threshold)} stroke="#dc2626" strokeDasharray="5 3" />
+        ))}
+        <line x1={L} x2={W - R} y1={sy(0)} y2={sy(0)} stroke="currentColor" strokeOpacity={0.5} />
+        {data.items.map((item, i) => {
+          const x = L + i * slot + slot * 0.15
+          const cx = x + slot * 0.35
+          const [y0, y1] = [sy(Math.max(0, item.value)), sy(Math.min(0, item.value))]
+          const r = role(item)
+          const color = r === 'variant' ? VARIANT : r === 'wildtype' ? WILDTYPE : '#94a3b8'
+          return (
+            <g key={item.label}>
+              {r && <rect x={L + i * slot} y={T - 4} width={slot} height={H - T - B + 8} fill={color} fillOpacity={0.08} rx={2} />}
+              <rect x={x} y={y0} width={slot * 0.7} height={Math.max(1, y1 - y0)} rx={1.5} fill={color}>
+                <title>{`${item.label}${r ? ` (${r})` : ''}: ${item.value}`}</title>
+              </rect>
+              {r === 'wildtype' && Math.abs(y1 - y0) < 3 && (
+                <circle cx={cx} cy={sy(0)} r={4} fill={WILDTYPE}><title>{`${item.label} (wildtype): ${item.value}`}</title></circle>
+              )}
+              {r === 'variant' && (
+                <text x={cx} y={(item.value < 0 ? y1 + 12 : y0 - 4)} textAnchor="middle" fontSize={10} fontWeight={700} fill={VARIANT}>
+                  {item.value.toFixed(2)}
+                </text>
+              )}
+              <text x={cx} y={H - 8} textAnchor="middle" fontSize={r ? 13 : 11} fill={r ? color : 'currentColor'} fontWeight={r ? 700 : 400}>
+                {item.label}
+              </text>
+            </g>
+          )
+        })}
+        {data.threshold !== undefined && (
+          <line x1={L} x2={W - R} y1={sy(data.threshold)} y2={sy(data.threshold)} stroke="#dc2626" strokeDasharray="5 3" />
+        )}
+        <text x={10} y={(T + H - B) / 2} textAnchor="middle" fontSize={10} fill="currentColor" transform={`rotate(-90 10 ${(T + H - B) / 2})`}>
+          {data.y_label}
+        </text>
+      </svg>
+      {(variant || wildtype) && (
+        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          {variant && <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-sm" style={{ background: VARIANT }} />
+            Variant {variant.label}: {variant.value.toFixed(2)}</span>}
+          {wildtype && <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full" style={{ background: WILDTYPE }} />
+            Wildtype {wildtype.label}: {wildtype.value.toFixed(2)}</span>}
+          {data.threshold !== undefined && <span className="inline-flex items-center gap-1.5"><span className="h-0 w-4 border-t-2 border-dashed border-red-600" />
+            Cut-off {data.threshold}</span>}
+        </div>
       )}
-      <text x={10} y={(T + H - B) / 2} textAnchor="middle" fontSize={10} fill="currentColor" transform={`rotate(-90 10 ${(T + H - B) / 2})`}>
-        {data.y_label}
-      </text>
-    </svg>
+    </div>
   )
 }
 

@@ -13,11 +13,13 @@ llama.cpp and LM Studio through `base_url`.
 
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import settings
+import request_log
 
 
 class LLMError(Exception):
@@ -80,7 +82,8 @@ class AnthropicClient(LLMClient):
         import anthropic
 
         self.profile = profile
-        self.client = anthropic.AsyncAnthropic(api_key=profile["api_key"], base_url=profile.get("base_url") or None)
+        self.client = anthropic.AsyncAnthropic(api_key=profile["api_key"], base_url=profile.get("base_url") or None,
+                                             http_client=request_log.sdk_http_client(anthropic))
 
     def _messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -119,15 +122,20 @@ class AnthropicClient(LLMClient):
         kwargs: Dict[str, Any] = {}
         if tools:
             kwargs["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
-        response = await self.client.messages.create(
-            model=self.profile["model"],
-            max_tokens=int(self.profile.get("max_tokens", 16000)),
-            system=system,
-            messages=self._messages(messages),
-            extra_body=extra_body or None,
-            extra_headers=extra_headers or None,
-            **kwargs,
-        )
+        start = time.monotonic()
+        try:
+            response = await self.client.messages.create(
+                model=self.profile["model"],
+                max_tokens=int(self.profile.get("max_tokens", 16000)),
+                system=system,
+                messages=self._messages(messages),
+                extra_body=extra_body or None,
+                extra_headers=extra_headers or None,
+                **kwargs,
+            )
+        except Exception as exc:
+            request_log.log_sdk_failure(exc, f"{self.client.base_url}v1/messages", start)
+            raise
         if response.stop_reason == "refusal":
             raise LLMError("the model declined this request")
         text = "".join(b.text for b in response.content if b.type == "text")
@@ -172,7 +180,8 @@ class OpenAIClient(LLMClient):
         import openai
 
         self.profile = profile
-        self.client = openai.AsyncOpenAI(api_key=profile.get("api_key") or "not-needed", base_url=profile.get("base_url") or None)
+        self.client = openai.AsyncOpenAI(api_key=profile.get("api_key") or "not-needed", base_url=profile.get("base_url") or None,
+                                         http_client=request_log.sdk_http_client(openai))
 
     def _messages(self, system: str, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = [{"role": "system", "content": system}]
@@ -199,9 +208,14 @@ class OpenAIClient(LLMClient):
             kwargs["response_format"] = {"type": "json_object"}
         if self.profile.get("max_tokens"):
             kwargs["max_tokens"] = int(self.profile["max_tokens"])
-        response = await self.client.chat.completions.create(
-            model=self.profile["model"], messages=self._messages(system, messages), **kwargs
-        )
+        start = time.monotonic()
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.profile["model"], messages=self._messages(system, messages), **kwargs
+            )
+        except Exception as exc:
+            request_log.log_sdk_failure(exc, f"{self.client.base_url}chat/completions", start)
+            raise
         message = response.choices[0].message
         calls = []
         for c in message.tool_calls or []:

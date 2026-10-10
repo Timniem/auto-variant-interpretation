@@ -8,6 +8,8 @@ import urllib.parse
 import urllib.request
 from typing import Dict, Optional, Protocol, Tuple
 
+from request_log import timed
+
 from .chromosomes import canonical_build, canonical_chrom
 from .models import NormalizationError, ReferenceUnavailable
 
@@ -105,11 +107,13 @@ class FastaReference:
 
 
 class EnsemblReference:
-    """Fetches reference bases from the Ensembl REST API, cached per block."""
+    """Fetches reference bases from the Ensembl REST API (UCSC when Ensembl is down), cached per block."""
 
     BLOCK = 2048
     RETRY_AFTER = 60.0  # seconds to skip Ensembl after it was unreachable
     SERVERS = {"GRCh38": "https://rest.ensembl.org", "GRCh37": "https://grch37.rest.ensembl.org"}
+    UCSC = "https://api.genome.ucsc.edu/getData/sequence"
+    UCSC_GENOMES = {"GRCh38": "hg38", "GRCh37": "hg19"}
 
     def __init__(self, build: str = "GRCh38", timeout: float = 20.0):
         self.build = canonical_build(build)
@@ -117,17 +121,18 @@ class EnsemblReference:
             raise NormalizationError(f"Ensembl has no reference for build {build}")
         self.timeout = timeout
         self._blocks: Dict[Tuple[str, int], str] = {}
-        self._down_until = 0.0
+        self._down_until = 0.0  # Ensembl skipped until then
+        self._ucsc_down_until = 0.0
         self._down_reason = ""
 
     def _block(self, chrom: str, index: int) -> str:
         key = (chrom, index)
-        if key not in self._blocks:
-            if time.monotonic() < self._down_until:
-                # Fail fast so a whole VCF does not wait on one timeout per record.
-                raise ReferenceUnavailable(self._down_reason)
-            start = index * self.BLOCK + 1
-            end = start + self.BLOCK - 1
+        if key in self._blocks:
+            return self._blocks[key]
+        start = index * self.BLOCK + 1
+        end = start + self.BLOCK - 1
+        ensembl_error: Optional[Exception] = None
+        if time.monotonic() >= self._down_until:
             region = urllib.parse.quote(f"{chrom}:{start}..{end}:1")
             url = (
                 f"{self.SERVERS[self.build]}/sequence/region/human/{region}"
@@ -135,20 +140,44 @@ class EnsemblReference:
             )
             req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with timed("GET", url), urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     self._blocks[key] = json.load(resp)["seq"].upper()
+                    return self._blocks[key]
             except urllib.error.HTTPError as exc:
                 if exc.code == 400:  # unknown contig or region past the chromosome end
                     raise NormalizationError(f"Ensembl has no sequence for {chrom}:{start}-{end}: {exc}")
-                self._mark_down(exc)
+                ensembl_error = exc
             except Exception as exc:  # DNS, proxy, timeout, malformed response
-                self._mark_down(exc)
-        return self._blocks[key]
+                ensembl_error = exc
+            # Skip Ensembl for a while so a whole VCF does not wait on one timeout per record.
+            self._down_until = time.monotonic() + self.RETRY_AFTER
+            self._down_reason = f"Ensembl sequence service unreachable: {ensembl_error}"
+        # Fallback: the same GRCh38/GRCh37 sequence from the UCSC Genome Browser API.
+        if time.monotonic() < self._ucsc_down_until:
+            raise ReferenceUnavailable(self._down_reason)  # both down: fail fast
+        try:
+            self._blocks[key] = self._ucsc(chrom, start, end)
+            return self._blocks[key]
+        except NormalizationError:
+            raise
+        except Exception as exc:
+            self._ucsc_down_until = time.monotonic() + self.RETRY_AFTER
+            self._down_reason = f"{self._down_reason or 'Ensembl sequence service unreachable'}; UCSC fallback failed too: {exc}"
+            raise ReferenceUnavailable(self._down_reason)
 
-    def _mark_down(self, exc: Exception) -> None:
-        self._down_until = time.monotonic() + self.RETRY_AFTER
-        self._down_reason = f"Ensembl sequence service unreachable: {exc}"
-        raise ReferenceUnavailable(self._down_reason)
+    def _ucsc(self, chrom: str, start: int, end: int) -> str:
+        c = chrom.removeprefix("chr")
+        params = {"genome": self.UCSC_GENOMES[self.build], "chrom": "chrM" if c in ("M", "MT") else f"chr{c}",
+                  "start": start - 1, "end": end}
+        url = f"{self.UCSC}?{urllib.parse.urlencode(params)}"
+        try:
+            with timed("GET", url), urllib.request.urlopen(url, timeout=self.timeout) as resp:
+                dna = json.load(resp).get("dna") or ""
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:  # unknown contig or region past the chromosome end
+                raise NormalizationError(f"no sequence for {chrom}:{start}-{end} in UCSC {params['genome']}: {exc}")
+            raise
+        return dna.upper()  # UCSC soft-masks repeats in lower case
 
     def fetch(self, chrom: str, start: int, end: int) -> str:
         chrom = canonical_chrom(chrom)

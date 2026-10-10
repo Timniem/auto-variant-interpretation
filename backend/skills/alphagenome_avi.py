@@ -94,6 +94,7 @@ def _pretty(feature: str) -> str:
 
 class AlphaGenomeAvi(Skill):
     name = "alphagenome_avi"
+    source_name = "AlphaGenome"
     description = (
         "Get the AlphaGenome Variant Impact (AVI) score for this single-nucleotide variant from the "
         "AlphaGenome Atlas: a Phred-scaled genome-wide rank of predicted molecular impact that combines "

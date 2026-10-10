@@ -5,12 +5,15 @@ import importlib
 import importlib.util
 import inspect
 import pkgutil
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
 
 import settings
+from request_log import describe_error
 
+from ._retry import RetryTransport
 from .base import CaseContext, Skill, SkillError, SkillResult
 
 _skills: Dict[str, Skill] = {}
@@ -121,6 +124,18 @@ def _check_args(skill: Skill, args: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+async def _stamp(skill: Skill, ctx: CaseContext, http: httpx.AsyncClient, result: SkillResult) -> None:
+    """Record when the source was queried and which release it served, for the criteria and the report."""
+    accessed = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        version = await skill.data_version(ctx, http)
+    except Exception:
+        version = skill.source_version
+    for e in result.evidence:
+        e.accessed = e.accessed or accessed
+        e.version = e.version or version
+
+
 async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None,
               http: Optional[httpx.AsyncClient] = None) -> SkillResult:
     """Run a skill. Never raises: failures come back as ok=False results."""
@@ -138,7 +153,8 @@ async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None
         return SkillResult(skill=name, ok=False, error=problem)
 
     owns_client = http is None
-    http = http or httpx.AsyncClient(timeout=skill.timeout, headers={"User-Agent": "auto-variant-interpreter/0.1"})
+    http = http or httpx.AsyncClient(timeout=skill.timeout, headers={"User-Agent": "auto-variant-interpreter/0.1"},
+                                     transport=RetryTransport())
     try:
         for needed in skill.needs:
             if needed not in ctx.ran:
@@ -151,15 +167,17 @@ async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None
         result = await asyncio.wait_for(skill.run(ctx, http, **args), timeout=skill.timeout)
         if result.ok and name not in ctx.ran:
             ctx.ran.append(name)
+        if result.ok:
+            await _stamp(skill, ctx, http, result)
         return result
     except SkillError as exc:
         return SkillResult(skill=name, ok=False, error=str(exc))
     except asyncio.TimeoutError:
         return SkillResult(skill=name, ok=False, error=f"timed out after {skill.timeout:.0f}s")
     except httpx.HTTPError as exc:
-        return SkillResult(skill=name, ok=False, error=f"service unreachable: {exc.__class__.__name__}: {exc}")
+        return SkillResult(skill=name, ok=False, error=f"service unreachable: {describe_error(exc)}")
     except Exception as exc:  # a broken skill must not take the job down
-        return SkillResult(skill=name, ok=False, error=f"{exc.__class__.__name__}: {exc}")
+        return SkillResult(skill=name, ok=False, error=describe_error(exc))
     finally:
         if owns_client:
             await http.aclose()

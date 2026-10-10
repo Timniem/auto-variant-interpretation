@@ -10,6 +10,15 @@
   downloads, cached for a day.
 - Monarch Initiative causal gene-disease links (OMIM, Orphanet, ClinGen), so
   genes without a ClinGen curation still show their diseases.
+- Gene2Phenotype (EMBL-EBI) curated disease mechanism ("loss of function",
+  "dominant negative", ...), from its all-panels download, cached for a day.
+- ClinVar: pathogenic or likely pathogenic nonsense and frameshift variants in
+  the gene, counted only when the curated sources above do not settle the
+  mechanism.
+
+Whether loss of function is the disease mechanism comes from the first source
+that establishes it: ClinGen dosage, an established recessive disease,
+Gene2Phenotype, ClinVar; gnomAD constraint only as a last resort (flagged).
 
 These decide whether loss of function is a disease mechanism (PVS1), whether
 missense is a common mechanism with little benign missense variation (PP2/BP1),
@@ -20,17 +29,20 @@ The skill also stores its conclusion in the case annotations for pvs1_helper.
 import asyncio
 import csv
 import io
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from ._ncbi import eutil
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
 
 GNOMAD_API = "https://gnomad.broadinstitute.org/api"
 CLINGEN_VALIDITY = "https://search.clinicalgenome.org/kb/gene-validity/download"
 CLINGEN_DOSAGE = "https://ftp.clinicalgenome.org/ClinGen_gene_curation_list_GRCh38.tsv"
 MONARCH_ASSOCIATIONS = "https://api-v3.monarchinitiative.org/v3/api/association"
+G2P_DOWNLOAD = "https://www.ebi.ac.uk/gene2phenotype/api/panel/all/download/"
 
 CONSTRAINT_QUERY = """
 query Constraint($geneId: String!) {
@@ -47,7 +59,10 @@ MIS_Z_CONSTRAINED = 3.09  # Samocha et al. 2014
 VALIDITY_ORDER = ["Definitive", "Strong", "Moderate", "Limited", "Disputed", "Refuted", "No Known Disease Relationship"]
 HI_LABELS = {"0": "no evidence", "1": "little evidence", "2": "emerging evidence", "3": "sufficient evidence",
              "30": "autosomal recessive gene", "40": "dosage sensitivity unlikely"}
+G2P_CONFIDENT = ("definitive", "strong", "moderate", "confirmed", "probable")  # current and older G2P confidence labels
+CLINVAR_LOF_MIN = 3  # distinct P/LP nonsense or frameshift variants (1+ star) that establish LoF as a mechanism
 CACHE_SECONDS = 24 * 3600
+SOURCE_TIMEOUT = 25.0  # the mechanism sources are optional: a slow one is skipped, not allowed to time out the skill
 _cache: Dict[str, Tuple[float, Any]] = {}
 _locks: Dict[str, asyncio.Lock] = {}
 
@@ -118,28 +133,64 @@ def moi_short(moi: str) -> str:
     return moi.strip() or "?"
 
 
-def lof_mechanism(hi_score: Optional[str], constraint: Optional[Dict[str, Any]], diseases: List[Dict[str, Any]]) -> Tuple[Optional[bool], str]:
-    """(is loss of function a disease mechanism, why). None when the evidence does not say."""
+def g2p_lof(rows: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """The first confident Gene2Phenotype record whose molecular mechanism is loss of function."""
+    for row in rows:
+        mechanism = pick(row, "molecular mechanism", "mutation consequence").lower()
+        confidence = pick(row, "confidence", "confidence category").lower()
+        if ("loss of function" in mechanism or "absent gene product" in mechanism) and confidence.startswith(G2P_CONFIDENT):
+            return {"disease": pick(row, "disease name"), "confidence": confidence, "mechanism": mechanism,
+                    "allelic": pick(row, "allelic requirement")}
+    return None
+
+
+def curated_mechanism(hi_score: Optional[str], diseases: List[Dict[str, Any]],
+                      g2p: Optional[Dict[str, str]] = None) -> Optional[Tuple[bool, str, str]]:
+    """(mechanism, why, source) from curated sources, or None when none of them settles it."""
     if hi_score == "3":
-        return True, "ClinGen: sufficient evidence for haploinsufficiency"
+        return True, "ClinGen: sufficient evidence for haploinsufficiency", "ClinGen dosage"
     if hi_score == "30":
-        return True, "ClinGen: autosomal recessive gene (loss of function of both copies)"
+        return True, "ClinGen: autosomal recessive gene (loss of function of both copies)", "ClinGen dosage"
     if hi_score == "40":
-        return False, "ClinGen: dosage sensitivity unlikely"
-    loeuf = (constraint or {}).get("oe_lof_upper")
-    pli = (constraint or {}).get("pli")
+        return False, "ClinGen: dosage sensitivity unlikely", "ClinGen dosage"
     recessive = [d for d in diseases if moi_short(d.get("moi", "")) == "AR" and validity_rank(d.get("classification", "Definitive")) <= 2]
     if recessive:
-        return True, "established autosomal recessive disease gene: biallelic loss of function is the usual mechanism"
+        return True, "established autosomal recessive disease gene: biallelic loss of function is the usual mechanism", "ClinGen validity"
+    if g2p:
+        return True, (f"Gene2Phenotype: {g2p['mechanism']} ({g2p['confidence']}) for {g2p['disease'] or 'a curated disease'}"
+                      + (f", {g2p['allelic']}" if g2p.get("allelic") else "")), "Gene2Phenotype"
+    return None
+
+
+def lof_mechanism(hi_score: Optional[str], constraint: Optional[Dict[str, Any]], diseases: List[Dict[str, Any]],
+                  g2p: Optional[Dict[str, str]] = None, clinvar_lof: Optional[int] = None) -> Tuple[Optional[bool], str, Optional[str]]:
+    """(is loss of function a disease mechanism, why, which source decided). None when the evidence does not say.
+    Curated sources first, then ClinVar's pathogenic LoF variants, and gnomAD constraint only as a last resort."""
+    curated = curated_mechanism(hi_score, diseases, g2p)
+    if curated:
+        return curated
+    if clinvar_lof is not None and clinvar_lof >= CLINVAR_LOF_MIN:
+        return True, (f"ClinVar: {clinvar_lof} pathogenic or likely pathogenic nonsense/frameshift variants in the gene "
+                      "(at least 1 star)"), "ClinVar"
+    loeuf = (constraint or {}).get("oe_lof_upper")
+    pli = (constraint or {}).get("pli")
     if loeuf is not None and loeuf < LOEUF_CONSTRAINED or pli is not None and pli >= PLI_INTOLERANT:
-        return True, f"gnomAD constraint (LOEUF {loeuf if loeuf is None else round(loeuf, 2)}, pLI {pli if pli is None else round(pli, 2)}) suggests loss-of-function intolerance; check that LoF is a known mechanism for the disease"
+        return True, (f"gnomAD constraint (LOEUF {loeuf if loeuf is None else round(loeuf, 2)}, pLI {pli if pli is None else round(pli, 2)}) "
+                      "suggests loss-of-function intolerance; no curated source or ClinVar LoF variants confirm it"), "gnomAD constraint"
     if hi_score in ("1", "2"):
-        return None, f"ClinGen: {HI_LABELS[hi_score]} for haploinsufficiency"
-    return None, "no ClinGen dosage curation and no strong gnomAD constraint; establish the disease mechanism first"
+        return None, f"ClinGen: {HI_LABELS[hi_score]} for haploinsufficiency", None
+    return None, "no curated mechanism, few ClinVar LoF variants and no strong gnomAD constraint; establish the disease mechanism first", None
+
+
+def lof_title(title: str) -> bool:
+    """A ClinVar title with a stop or frameshift protein change, e.g. (p.Arg1443Ter) or (p.Glu23fs)."""
+    return bool(re.search(r"\(p\.[A-Z][a-z]{2}\d+(Ter|\*|[A-Z][a-z]{2}fs|fs)", title or ""))
 
 
 class GeneContext(Skill):
     name = "gene_context"
+    source_name = "Gene context"
+    source_version = "ClinGen and Gene2Phenotype downloads, gnomAD v4.1 constraint"
     description = (
         "Gene-level context: gnomAD constraint (pLI, LOEUF, missense Z), ClinGen gene-disease validity with mode of "
         "inheritance, ClinGen dosage sensitivity (haploinsufficiency), and Monarch causal disease links. Use it to "
@@ -160,18 +211,19 @@ class GeneContext(Skill):
         if hgnc is not None and not str(hgnc).startswith("HGNC:"):
             hgnc = f"HGNC:{hgnc}"
 
-        constraint, validity, dosage, monarch = await asyncio.gather(
+        constraint, validity, dosage, monarch, g2p_rows = await asyncio.gather(
             self._constraint(http, gene_id), self._validity(http, gene), self._dosage(http, gene), self._monarch(http, hgnc),
-            return_exceptions=True)
+            asyncio.wait_for(self._g2p(http, gene), SOURCE_TIMEOUT), return_exceptions=True)
         notes: List[str] = []
         for label, value in (("gnomAD constraint", constraint), ("ClinGen validity", validity), ("ClinGen dosage", dosage),
-                             ("Monarch", monarch)):
+                             ("Monarch", monarch), ("Gene2Phenotype", g2p_rows)):
             if isinstance(value, BaseException):
                 notes.append(f"{label} unavailable ({value.__class__.__name__})")
         constraint = None if isinstance(constraint, BaseException) else constraint
         validity = [] if isinstance(validity, BaseException) else validity
         dosage = None if isinstance(dosage, BaseException) else dosage
         monarch = [] if isinstance(monarch, BaseException) else monarch
+        g2p_rows = [] if isinstance(g2p_rows, BaseException) else g2p_rows
         if constraint is None and not validity and dosage is None and not monarch and notes:
             raise SkillError("; ".join(notes))
 
@@ -188,9 +240,16 @@ class GeneContext(Skill):
 
         hi = pick(dosage, "Haploinsufficiency Score") if dosage else ""
         ts = pick(dosage, "Triplosensitivity Score", "Triplosensitive Score") if dosage else ""
-        mechanism, why = lof_mechanism(hi or None, constraint, diseases)
+        g2p = g2p_lof(g2p_rows)
+        clinvar_lof = None
+        if curated_mechanism(hi or None, diseases, g2p) is None:  # only needed when curation does not settle it
+            try:
+                clinvar_lof = await asyncio.wait_for(self._clinvar_lof(http, gene), SOURCE_TIMEOUT)
+            except Exception as exc:
+                notes.append(f"ClinVar LoF count unavailable ({exc.__class__.__name__})")
+        mechanism, why, source = lof_mechanism(hi or None, constraint, diseases, g2p, clinvar_lof)
         mois = sorted({moi_short(d["moi"]) for d in diseases if d.get("moi")})
-        ctx.annotations["gene_context"] = {"lof_mechanism": mechanism, "lof_why": why, "hi_score": hi or None,
+        ctx.annotations["gene_context"] = {"lof_mechanism": mechanism, "lof_why": why, "lof_source": source, "hi_score": hi or None,
                                            "constraint": constraint, "moi": mois}
 
         scores: List[Score] = []
@@ -224,6 +283,11 @@ class GeneContext(Skill):
             rows.append(["ClinGen haploinsufficiency", hi, HI_LABELS.get(hi, "")])
         if ts:
             rows.append(["ClinGen triplosensitivity", ts, HI_LABELS.get(ts, "")])
+        if g2p:
+            rows.append(["Gene2Phenotype mechanism", g2p["mechanism"], f"{g2p['confidence']}, {g2p['disease']}"])
+        if clinvar_lof is not None:
+            rows.append(["ClinVar P/LP nonsense or frameshift", str(clinvar_lof),
+                         f"{CLINVAR_LOF_MIN}+ establish loss of function as a mechanism"])
         best = next((d for d in diseases if d["source"] == "ClinGen"), None)
         if best:
             scores.append(Score(tool="ClinGen validity", name="gene-disease validity", value=best["classification"],
@@ -240,7 +304,8 @@ class GeneContext(Skill):
                                       d["source"]] for d in diseases[:15]]})]
         if rows:
             views.append(View(kind="table", title=f"{gene}: constraint and dosage",
-                              caption="gnomAD v4 constraint and ClinGen dosage sensitivity.",
+                              caption="gnomAD v4 constraint, ClinGen dosage sensitivity and the loss-of-function evidence "
+                                      f"(decided by: {source or 'nothing conclusive'}).",
                               data={"columns": ["Measure", "Value", "Reading"], "rows": rows}))
 
         parts = []
@@ -260,8 +325,11 @@ class GeneContext(Skill):
         parts += notes
         links = [f"https://gnomad.broadinstitute.org/gene/{gene_id}?dataset=gnomad_r4"] if gene_id else []
         links.append(f"https://search.clinicalgenome.org/kb/genes/{hgnc}" if hgnc else "https://search.clinicalgenome.org")
+        if g2p:
+            links.append(f"https://www.ebi.ac.uk/gene2phenotype/search?query={gene}")
         data = {"gene": gene, "diseases": diseases[:15], "constraint": constraint, "haploinsufficiency": hi or None,
-                "triplosensitivity": ts or None, "lof_mechanism": mechanism, "lof_why": why, "moi": mois}
+                "triplosensitivity": ts or None, "lof_mechanism": mechanism, "lof_why": why, "lof_source": source,
+                "g2p": g2p, "clinvar_lof": clinvar_lof, "moi": mois}
         return self.ok(self.evidence(f"{gene}: " + "; ".join(parts) + ".", data, links, scores, views))
 
     @staticmethod
@@ -291,6 +359,45 @@ class GeneContext(Skill):
 
         rows = await _cached("dosage", fetch)
         return next((r for r in rows if pick(r, "Gene Symbol").upper() == gene.upper()), None)
+
+    @staticmethod
+    async def _g2p(http: httpx.AsyncClient, gene: str) -> List[Dict[str, str]]:
+        async def fetch():
+            r = await http.get(G2P_DOWNLOAD, timeout=SOURCE_TIMEOUT, follow_redirects=True)
+            r.raise_for_status()
+            content = r.content
+            if content[:2] == b"\x1f\x8b":
+                import gzip
+                content = gzip.decompress(content)
+            text = content.decode("utf-8", "replace")
+            return [{(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+                    for row in csv.DictReader(io.StringIO(text))]
+
+        rows = await _cached("g2p", fetch)
+        return [r for r in rows if pick(r, "gene symbol").upper() == gene.upper()]
+
+    @staticmethod
+    async def _clinvar_lof(http: httpx.AsyncClient, gene: str) -> int:
+        """Distinct ClinVar P/LP nonsense or frameshift variants in the gene with at least 1 star (first 200 hits)."""
+        from .clinvar import review_stars
+
+        term = f'{gene}[gene] AND ("clinsig pathogenic"[Properties] OR "clinsig likely pathogenic"[Properties])'
+        found = (await eutil(http, "esearch", db="clinvar", term=term, retmax=200, retmode="json")).json()
+        ids = found.get("esearchresult", {}).get("idlist", [])
+        if not ids:
+            return 0
+        docs = (await eutil(http, "esummary", db="clinvar", id=",".join(ids), retmode="json")).json().get("result", {})
+        count = 0
+        for uid in docs.get("uids", []):
+            doc = docs.get(uid) or {}
+            germline = doc.get("germline_classification") or doc.get("clinical_significance") or {}
+            cls = (germline.get("description") or "").lower()
+            if "pathogenic" not in cls or "conflicting" in cls or "benign" in cls or review_stars(germline.get("review_status")) < 1:
+                continue
+            consequences = " ".join(doc.get("molecular_consequence_list") or []).lower()
+            if lof_title(doc.get("title", "")) or "nonsense" in consequences or "frameshift" in consequences:
+                count += 1
+        return count
 
     @staticmethod
     async def _monarch(http: httpx.AsyncClient, hgnc: Optional[str]) -> List[Dict[str, Any]]:

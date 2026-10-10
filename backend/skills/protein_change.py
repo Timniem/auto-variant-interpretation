@@ -75,10 +75,13 @@ async def protein_sequence(ctx: CaseContext, http: httpx.AsyncClient) -> str:
     seq: Optional[str] = None
     protein_id = ctx.annotations.get("protein_id")
     if protein_id:
-        r = await http.get(ENSEMBL_SEQUENCE_URL.format(id=protein_id.split(".")[0]),
-                           params={"type": "protein"}, headers={"Accept": "application/json"})
-        if r.status_code == 200:
-            seq = r.json().get("seq")
+        try:
+            r = await http.get(ENSEMBL_SEQUENCE_URL.format(id=protein_id.split(".")[0]),
+                               params={"type": "protein"}, headers={"Accept": "application/json"})
+            if r.status_code == 200:
+                seq = r.json().get("seq")
+        except httpx.HTTPError:
+            pass  # Ensembl's sequence service is down: UniProt below
     if not seq and ctx.annotations.get("uniprot"):
         r = await http.get(UNIPROT_FASTA_URL.format(acc=ctx.annotations["uniprot"]))
         if r.status_code == 200:

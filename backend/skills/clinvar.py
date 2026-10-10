@@ -7,6 +7,7 @@ import httpx
 
 from ._ncbi import eutil
 from .base import CaseContext, Score, Skill, SkillResult
+from ._versions import clinvar_release
 from .protein_change import THREE, parse_change
 
 
@@ -106,6 +107,8 @@ def clinvar_score(record: Dict[str, Any]) -> Score:
 
 class ClinVar(Skill):
     name = "clinvar"
+    source_name = "ClinVar"
+    source_version = None
     description = (
         "Look up ClinVar for submitted classifications of this exact variant (pathogenic, benign, "
         "uncertain), the review status and the conditions. Also lists other ClinVar variants at the "
@@ -113,6 +116,9 @@ class ClinVar(Skill):
     )
     optional_secrets = ["NCBI_API_KEY", "NCBI_EMAIL"]
     prefetchable = True
+
+    async def data_version(self, ctx: CaseContext, http: httpx.AsyncClient) -> Optional[str]:
+        return await clinvar_release(http)
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         v = ctx.variant

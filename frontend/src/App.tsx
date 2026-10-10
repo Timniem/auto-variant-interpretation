@@ -3,13 +3,14 @@ import { Button } from "./ui/button";
 import { ThemeToggle } from "./ThemeToggle";
 import { useTheme } from '@/theme';
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
-import { ArrowUp, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { ArrowUp, FileUp, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { CasePanel, SettingsDialog } from "./Settings";
-import { HistoryPanel } from "./History";
+import { HistoryPanel, title as entryTitle } from "./History";
 import { Dots } from "./Dots";
+import { Dismissible } from "./Dismissible";
 import { ScoreView, statusLine } from "./Results";
 import { ToolboxView } from "./Toolbox";
-import { api, RULE_SETS, type HistoryEntry, type JobEvent, type NormalizedVariant, type RuleSet, type VariantResult } from "./api";
+import { api, MAX_VCF_VARIANTS, RULE_SETS, type HistoryEntry, type JobEvent, type NormalizedVariant, type RuleSet, type VariantResult } from "./api";
 
 const RULE_SET_KEY = "interpreter-rule-set";
 
@@ -50,9 +51,13 @@ export default function App() {
   const [pending, setPending] = useState<NormalizedVariant[]>([]);
   const [running, setRunning] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
+  const [jobInput, setJobInput] = useState("");  // what the open job was started with
+  const [starting, setStarting] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null);  // the VCF variant opened from the list
   const [error, setError] = useState("");
   const sidebarRef = useRef<HTMLElement>(null);
   const closeStreamRef = useRef<(() => void) | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => () => closeStreamRef.current?.(), []);
 
@@ -60,6 +65,13 @@ export default function App() {
     api.history().then(setHistory).catch(() => {});
   }, []);
   useEffect(loadHistory, [loadHistory]);
+  // Jobs keep running on the server when another one is opened; refresh the history until they finish.
+  const anyRunning = history.some((e) => e.status === 'running');
+  useEffect(() => {
+    if (!anyRunning) return;
+    const t = window.setInterval(loadHistory, 2500);
+    return () => window.clearInterval(t);
+  }, [anyRunning, loadHistory]);
 
   // Handle window resize to collapse sidebar on small screens
   useEffect(() => {
@@ -129,8 +141,21 @@ export default function App() {
     setEvents([]);
     setResults([]);
     setJobId(null);
+    setSelected(null);
     setPending([]);
     setError("");
+  };
+
+  // A rerun replaces the variant's result; a first result is added.
+  const upsertResult = (r: VariantResult) =>
+    setResults((prev) => {
+      const i = prev.findIndex((x) => x.variant.variant_id === r.variant.variant_id);
+      return i < 0 ? [...prev, r] : prev.map((x, j) => (j === i ? r : x));
+    });
+  const rerunFailed = async (variantId: string, skills?: string[]) => {
+    if (!jobId) return;
+    const out = await api.rerunFailed(jobId, variantId, skills);
+    upsertResult(out.result);
   };
 
   // Follow a job's event stream. A finished or saved job replays all its events
@@ -144,8 +169,8 @@ export default function App() {
         setEvents((prev) => [...prev, event]);
         if (event.type === "normalized") {
           setPending((prev) => [...prev, ...(event.variants as NormalizedVariant[])]);
-        } else if (event.type === "variant_result") {
-          setResults((prev) => [...prev, event.result as VariantResult]);
+        } else if (event.type === "variant_result" || event.type === "variant_rescored") {
+          upsertResult(event.result as VariantResult);
         }
       },
       () => {
@@ -155,27 +180,45 @@ export default function App() {
     );
   };
 
-  const startJob = async (create: () => Promise<{ job_id: string }>) => {
+  // Starting a job only stops following the open one; that one keeps running on the server.
+  const startJob = async (input: string, create: () => Promise<{ job_id: string }>) => {
     reset();
+    setJobInput(input);
     setRunning(true);
+    setStarting(true);
     try {
       const { job_id } = await create();
       follow(job_id);
+      loadHistory();
     } catch (e) {
       setError((e as Error).message);
       setRunning(false);
+    } finally {
+      setStarting(false);
     }
+  };
+
+  const cancelJob = async (id: string) => {
+    setHistory((prev) => prev.map((e) => (e.id === id ? { ...e, status: 'cancelled' } : e)));
+    try {
+      await api.cancelJob(id);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+    loadHistory();
   };
 
   const openSaved = (entry: HistoryEntry) => {
     if (entry.id === jobId) return;
     reset();
     setVariant(entry.input ?? "");
+    setJobInput(entry.input ?? "");
     follow(entry.id);
     if (window.innerWidth < 640) setIsSidebarCollapsed(true);
   };
 
   const deleteSaved = async (entry: HistoryEntry) => {
+    if (entry.status === 'running') return cancelJob(entry.id);
     setHistory((prev) => prev.filter((e) => e.id !== entry.id));
     try {
       await api.deleteHistory(entry.id);
@@ -184,10 +227,20 @@ export default function App() {
     }
   };
 
+  // The open job's own input cannot be started again while it runs; anything else can,
+  // and the open job carries on in the background.
+  const sameAsRunning = running && variant.trim() === jobInput.trim();
+  const canRun = !!variant.trim() && !starting && !sameAsRunning;
   const handleRun = () => {
-    if (!variant.trim() || running) return;
-    startJob(() => api.createJob(variant.trim(), build));
+    if (!canRun) return;
+    startJob(variant.trim(), () => api.createJob(variant.trim(), build));
   };
+  const handleVcf = (file: File | undefined) => {
+    if (!file || starting) return;
+    setVariant("");
+    startJob(file.name, () => api.createVcfJob(file, build));
+  };
+  const background = history.filter((e) => e.status === 'running' && e.id !== jobId);
 
   const hasOutput = events.length > 0 || !!error;
 
@@ -301,12 +354,32 @@ export default function App() {
                 }}
                 aria-label="Variant"
                 placeholder="17-43045712-G-A, NM_007294.4:c.68_69del or rs80357906"
-                className="w-full rounded-lg bg-background border outline-none px-4 py-3 pr-12"
+                className="w-full rounded-lg bg-background border outline-none px-4 py-3 pr-20"
               />
+              {/* VCF upload: a ranked list of up to MAX_VCF_VARIANTS variants */}
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".vcf,.vcf.gz,.gz,text/vcf"
+                className="hidden"
+                onChange={(e) => { handleVcf(e.target.files?.[0]); e.target.value = ""; }}
+              />
+              <Button
+                onClick={() => fileRef.current?.click()}
+                disabled={starting}
+                className="absolute right-10 top-1/2 -translate-y-1/2 h-8 w-8 p-0"
+                variant="ghost"
+                size="icon"
+                aria-label="Upload a VCF"
+                title={`Upload a VCF (up to ${MAX_VCF_VARIANTS} variants)`}
+              >
+                <FileUp className="h-4 w-4" />
+              </Button>
               {/* Run button (up arrow icon) */}
               <Button
                 onClick={handleRun}
-                disabled={!variant.trim() || running}
+                disabled={!canRun}
+                title={sameAsRunning ? 'This variant is being scored' : undefined}
                 className="absolute right-2 top-1/2 -translate-y-1/2 h-8 w-8 p-0"
                 variant="ghost"
                 size="icon"
@@ -317,16 +390,39 @@ export default function App() {
             </div>
           </div>
 
+          {background.length > 0 && (
+            <div className="mx-auto mt-3 w-full max-w-2xl space-y-1 rounded-md border bg-muted/50 px-3 py-2 text-sm" role="status">
+              {background.map((e) => (
+                <div key={e.id} className="flex flex-wrap items-center gap-x-2">
+                  <span className="min-w-0 truncate">
+                    <span className="font-medium">{entryTitle(e)}</span>
+                    <span className="text-muted-foreground"> is still scoring in the background<Dots /></span>
+                  </span>
+                  <span className="ml-auto flex gap-1">
+                    <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => openSaved(e)}>Open</Button>
+                    <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => cancelJob(e.id)}>Cancel</Button>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {hasOutput && (
             <div className="mx-auto mt-4 w-full max-w-3xl space-y-4">
               {(error || statusLine(events, running)) && (
-                <p className="text-sm text-muted-foreground" role="status">
-                  {error ? <span className="text-destructive">{error}</span> : <>{statusLine(events, running)}{running && <Dots />}</>}
+                <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" role="status">
+                  {error ? <Dismissible key={error} className="text-destructive">{error}</Dismissible> : <span>{statusLine(events, running)}{running && <Dots />}</span>}
+                  {running && jobId && !error && (
+                    <Button variant="ghost" size="sm" className="h-7 px-2"
+                      onClick={() => cancelJob(jobId)}>
+                      Cancel
+                    </Button>
+                  )}
                 </p>
               )}
               {/* Both stay mounted so toolbox results survive switching tabs */}
-              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} ruleSet={ruleSet} /></div>
-              <div hidden={mode !== 'toolbox'}><ToolboxView jobId={jobId} results={results} pending={pending} /></div>
+              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} ruleSet={ruleSet} selected={selected} onSelect={setSelected} onRerun={rerunFailed} jobId={jobId} /></div>
+              <div hidden={mode !== 'toolbox'}><ToolboxView jobId={jobId} results={results} pending={pending} variantId={selected} onVariant={setSelected} /></div>
             </div>
           )}
 

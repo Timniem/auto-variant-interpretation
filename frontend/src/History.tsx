@@ -1,6 +1,8 @@
-// Sidebar history: every finished job is saved on the backend and can be reopened.
+// Sidebar history: jobs still running (they keep going in the background) and every finished
+// job saved on the backend; both can be opened.
 import { FileText, X } from 'lucide-react'
 import type { HistoryEntry, RuleSet } from './api'
+import { Dots } from './Dots'
 import { shortSeq } from './utils'
 
 const DOT: Record<string, string> = {
@@ -27,7 +29,7 @@ function when(seconds: number): string {
     : d.toLocaleDateString([], { day: 'numeric', month: 'short' })
 }
 
-function title(e: HistoryEntry): string {
+export function title(e: HistoryEntry): string {
   if (e.kind === 'vcf') return e.input || 'VCF'
   const v = e.variants[0]
   if (!v) return e.input || e.id
@@ -36,6 +38,7 @@ function title(e: HistoryEntry): string {
 }
 
 function subtitle(e: HistoryEntry): string {
+  if (e.status === 'running') return e.variants[0] ? shortSeq(e.variants[0].build_variant_id) : ''
   if (e.kind === 'vcf') return `${e.variants.length} variant${e.variants.length === 1 ? '' : 's'} interpreted`
   if (e.status === 'error' && !e.variants.length) return `${shortSeq(e.input ?? '')} · failed`
   return shortSeq(e.variants[0]?.build_variant_id ?? e.input ?? '')
@@ -70,7 +73,10 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
                   <span className="truncate font-medium">{title(e)}</span>
                 </div>
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  {e.kind !== 'vcf' && classes[0] && (
+                  {e.status === 'running' && (
+                    <span className="flex shrink-0 items-center text-foreground">Scoring<Dots /></span>
+                  )}
+                  {e.status !== 'running' && e.kind !== 'vcf' && classes[0] && (
                     <span className="flex shrink-0 items-center gap-1" title={classes[0]}>
                       <span className={`h-2 w-2 rounded-full ${DOT[classes[0]] ?? 'bg-zinc-400'}`} />
                       {SHORT[classes[0]] ?? classes[0]}
@@ -83,8 +89,8 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
               <button
                 type="button"
                 onClick={() => onDelete(e)}
-                aria-label={`Remove ${title(e)} from history`}
-                title="Remove from history"
+                aria-label={e.status === 'running' ? `Cancel scoring ${title(e)}` : `Remove ${title(e)} from history`}
+                title={e.status === 'running' ? 'Cancel this scoring' : 'Remove from history'}
                 className="absolute right-1 top-1.5 rounded p-0.5 text-muted-foreground opacity-0 outline-none hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
               >
                 <X className="h-3.5 w-3.5" />

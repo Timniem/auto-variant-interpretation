@@ -1,10 +1,11 @@
 """Gene, transcript and consequence via the Ensembl VEP REST API."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import httpx
 
 from .base import CaseContext, Score, Skill, SkillError, SkillResult
+from ._versions import ensembl_release
 
 VEP_URL = "https://rest.ensembl.org/vep/homo_sapiens/region"
 # Predictor plugins the Ensembl REST VEP can add (GRCh38). If the server rejects
@@ -13,14 +14,19 @@ PLUGINS = {"CADD": 1, "REVEL": 1, "SpliceAI": 1, "AlphaMissense": 1}
 GRCH37_VEP_URL = "https://grch37.rest.ensembl.org/vep/homo_sapiens/region"
 
 
+TRANSCRIPT_BASIS = {"mane_select": "MANE Select", "canonical": "Ensembl canonical"}
+
+
 def _pick_transcript(consequences: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """MANE Select first, then Ensembl canonical, then the first protein-coding one."""
+    """MANE Select first, then Ensembl canonical, then the first protein-coding one.
+    The returned dict carries why it was picked under "_basis"."""
     for key in ("mane_select", "canonical"):
         for tc in consequences:
             if tc.get(key):
-                return tc
+                return {**tc, "_basis": TRANSCRIPT_BASIS[key]}
     coding = [tc for tc in consequences if tc.get("biotype") == "protein_coding"]
-    return (coding or consequences or [{}])[0]
+    picked = (coding or consequences or [{}])[0]
+    return {**picked, "_basis": "first protein-coding transcript" if coding else ("first transcript" if picked else None)}
 
 
 def _uniprot(tc: Dict[str, Any]) -> Any:
@@ -32,12 +38,17 @@ def _uniprot(tc: Dict[str, Any]) -> Any:
 
 class EnsemblVep(Skill):
     name = "ensembl_vep"
+    source_name = "Ensembl VEP"
+    source_version = None
     description = (
         "Annotate the variant with Ensembl VEP: gene symbol, MANE/canonical transcript, "
         "HGVS c. and p. notation, molecular consequence and impact, SIFT/PolyPhen where available, "
         "and known rsIDs. Use first when the gene or consequence is unknown."
     )
     prefetchable = True
+
+    async def data_version(self, ctx: CaseContext, http: httpx.AsyncClient) -> Optional[str]:
+        return await ensembl_release(http, ctx.variant.build)
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         v = ctx.variant
@@ -66,7 +77,8 @@ class EnsemblVep(Skill):
             "gene": tc.get("gene_symbol"),
             "gene_id": tc.get("gene_id"),
             "transcript": tc.get("transcript_id"),
-            "mane_select": tc.get("mane_select"),
+            "mane_select": tc.get("mane_select"),  # the matching RefSeq (NM_) transcript
+            "transcript_basis": tc.get("_basis"),
             "hgvsc": tc.get("hgvsc"),
             "hgvsp": tc.get("hgvsp"),
             "consequence": tc.get("consequence_terms") or [r.get("most_severe_consequence")],
@@ -86,7 +98,8 @@ class EnsemblVep(Skill):
             "cds_end": tc.get("cds_end"),
             "protein_end": tc.get("protein_end"),
         }
-        ctx.annotations.update({k: data[k] for k in ("gene", "gene_id", "hgvsc", "hgvsp", "rsids", "transcript", "protein_id",
+        ctx.annotations.update({k: data[k] for k in ("gene", "gene_id", "hgvsc", "hgvsp", "rsids", "transcript", "mane_select",
+                                                     "transcript_basis", "protein_id",
                                                      "protein_start", "amino_acids", "uniprot", "hgnc_id", "consequence",
                                                      "exon", "intron", "strand", "cds_start", "cds_end",
                                                      "protein_end") if data[k]})

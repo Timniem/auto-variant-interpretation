@@ -51,7 +51,7 @@ export type Alignment = {
   rows: { name: string; seq: string; identity: number }[]
 }
 
-export type Bars = { items: { label: string; value: number; highlight?: boolean }[]; y_label: string; threshold?: number }
+export type Bars = { items: { label: string; value: number; highlight?: boolean; role?: 'variant' | 'wildtype' }[]; y_label: string; threshold?: number }
 
 export type Lollipop = {
   length: number
@@ -109,7 +109,10 @@ export type AcmgCriterion = {
   source?: string  // the tools or papers it comes from
   ref?: string  // the guideline it follows
   departure?: string | null  // where and why it departs from that guideline
+  sources?: CriterionSource[]  // the records behind it, with data release and access time
 }
+// A database record or paper a criterion rests on (backend services/acmg_rules.py _source).
+export type CriterionSource = { name: string; url?: string | null; version?: string | null; accessed?: string | null; title?: string | null }
 export type EvidenceCategory = { name: string; sources: string[]; codes: string[]; criteria: string[] }
 // The ACMG rule sets the sidebar can pick (backend services/acmg_rules.py FRAMEWORKS); every job is scored with all.
 export type RuleSet = 'clingen' | 'clingen_table5' | 'acmg2015'
@@ -119,17 +122,34 @@ export const RULE_SETS: [RuleSet, string][] = [
   ['acmg2015', 'ACMG/AMP 2015 (Richards)'],
 ]
 
-export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet; points?: number; table5?: string; clinvar?: ClinVarCall | null }
+export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet; points?: number; table5?: string; clinvar?: ClinVarCall | null; lovd?: LovdCall[] }
 
 // ClinVar's own classification of this variant: shown beside ours, not counted (ClinGen retired PP5/BP6).
 export type ClinVarCall = {
   classification: string | null; review_status: string | null; stars: number; accession: string | null; id: string | null
+  source?: CriterionSource | null
   agreement?: 'same' | 'same_direction' | 'differs' | null
+}
+
+// LOVD's entries for this exact variant, one row per LOVD database: each entry's clinical classification (with its
+// method, e.g. ACMG) and the variant effect submitters reported and curators concluded (LOVD's +, +?, ?, -?, -).
+// Shown beside ours like ClinVar, not counted.
+export type LovdEffect = { code: string; label: string; short: string | null; direction: Direction | null; count?: number }
+export type LovdClass = { raw: string; label: string; direction: Direction | null; note: string | null; method: string | null }
+export type LovdClassCount = { label: string; direction: Direction | null; methods: string[]; count: number }
+export type LovdRecord = { id: string; url: string; dna: string[]; classification: LovdClass | null; concluded: LovdEffect[]; reported: LovdEffect[]; times_reported: number; owned_by: string[]; created?: string | null }
+export type LovdCall = {
+  instance: string; entries: number; times_reported: number; concluded: LovdEffect[]; reported: LovdEffect[]
+  consensus: 'pathogenic' | 'benign' | 'conflicting' | null; records: LovdRecord[]; source?: CriterionSource | null
+  classifications: LovdClassCount[]; classifications_read: boolean
 }
 
 export type VariantResult = {
   variant: NormalizedVariant
-  annotations: { gene?: string; hgvsc?: string; hgvsp?: string; rsids?: string[] }
+  annotations: {
+    gene?: string; hgvsc?: string; hgvsp?: string; rsids?: string[]
+    transcript?: string; mane_select?: string; transcript_basis?: string; protein_id?: string
+  }
   evidence: Evidence[]
   scores: Score[]
   evidence_summary: string[]
@@ -141,7 +161,10 @@ export type VariantResult = {
   outputs: Record<string, unknown>
   errors: string[]
   usage: Record<string, number>
+  failed_tools?: { skill: string; error: string | null }[]  // scoring tools that failed; they can be rerun
 }
+
+export type RerunResult = { variant_id: string; result: VariantResult; rerun: { skill: string; ok: boolean; error: string | null }[] }
 
 // A finished job, saved on the backend and listed in the sidebar history.
 export type HistoryEntry = {
@@ -152,6 +175,9 @@ export type HistoryEntry = {
   created_at: number
   variants: { variant_id: string; build_variant_id: string; gene?: string; hgvsp?: string; hgvsc?: string; classification?: string | null; classifications?: Partial<Record<RuleSet, string | null>> }[]
 }
+
+// At most this many VCF variants are interpreted (the backend enforces it too).
+export const MAX_VCF_VARIANTS = 100
 
 export type SavedJob = { id: string; input: string | null; status: string; results: VariantResult[]; events: JobEvent[] }
 
@@ -190,12 +216,17 @@ export type Settings = {
   llm_profiles: Record<string, LlmProfile>
   secrets: Record<string, boolean>
   max_vcf_variants_for_agents: number
+  log_level: LogLevel
+  log_level_env: string | null
 }
+
+export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'OFF'
 
 export type SettingsUpdate = {
   llm_profiles?: Record<string, Partial<LlmProfile>>
   secrets?: Record<string, string>
   max_vcf_variants_for_agents?: number
+  log_level?: LogLevel
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -219,13 +250,26 @@ const json = (body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 })
 
+// The standalone HTML report of one variant (interactive; print it for a PDF).
+export const reportUrl = (jobId: string, variantId: string, ruleSet?: string) =>
+  `${BASE}/jobs/${jobId}/variants/${encodeURIComponent(variantId)}/report${ruleSet ? `?rule_set=${ruleSet}` : ''}`
+
 export const api = {
   normalize: (variant: string, build?: string) =>
     request<NormalizedVariant[]>('/variants/normalize', json({ variant, build: build || null })),
   createJob: (variant: string, build: string) =>
     request<{ job_id: string }>('/jobs', json({ variant, build: build || null })),
+  createVcfJob: (file: File, build: string) => {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('build', build)
+    return request<{ job_id: string }>('/jobs/vcf', { method: 'POST', body: form })
+  },
+  rerunFailed: (jobId: string, variantId: string, skills: string[] = []) =>
+    request<RerunResult>(`/jobs/${jobId}/variants/${encodeURIComponent(variantId)}/rerun`, json({ skills })),
   job: (jobId: string) => request<SavedJob>(`/jobs/${jobId}`),
   history: () => request<HistoryEntry[]>('/history'),
+  cancelJob: (jobId: string) => request<{ status: string }>(`/jobs/${jobId}/cancel`, { method: 'POST' }),
   deleteHistory: (jobId: string) => request<{ deleted: boolean }>(`/history/${jobId}`, { method: 'DELETE' }),
   skills: () => request<Skill[]>('/skills'),
   // For each Toolbox skill: null when it fits the variant, else why not.

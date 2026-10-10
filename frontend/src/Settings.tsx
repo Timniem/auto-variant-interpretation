@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Settings as Cog } from 'lucide-react'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from './ui/dialog'
-import { api, RULE_SETS, type LlmProfile, type RuleSet, type Settings, type Skill } from './api'
+import { api, RULE_SETS, type LlmProfile, type LogLevel, type RuleSet, type Settings, type Skill } from './api'
 import { InfoTip } from './Explain'
 
 const field = 'w-full rounded-md border bg-background px-2 py-1.5 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring'
@@ -56,6 +56,7 @@ export function SettingsDialog() {
   const [skills, setSkills] = useState<Skill[]>([])
   const [profile, setProfile] = useState<LlmProfile | null>(null)
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({})
+  const [logLevel, setLogLevel] = useState<LogLevel>('INFO')
   const [status, setStatus] = useState<string>('')
 
   const load = async () => {
@@ -64,6 +65,7 @@ export function SettingsDialog() {
       setSettings(s)
       setSkills(sk)
       setProfile(s.llm_profiles.default)
+      setLogLevel(s.log_level)
       setStatus('')
     } catch (e) {
       setStatus(`Backend not reachable: ${(e as Error).message}`)
@@ -79,7 +81,7 @@ export function SettingsDialog() {
     setStatus('Saving…')
     try {
       const secrets = Object.fromEntries(Object.entries(secretDrafts).filter(([, v]) => v.trim()))
-      await api.saveSettings({ llm_profiles: { default: profile }, secrets })
+      await api.saveSettings({ llm_profiles: { default: profile }, secrets, log_level: logLevel })
       setSecretDrafts({})
       window.dispatchEvent(new Event('skills-changed'))  // a new key can make Toolbox tools available
       await load()
@@ -118,7 +120,7 @@ export function SettingsDialog() {
       <DialogContent>
         <div className="border-b px-5 py-4 pr-12">
           <DialogTitle>Settings</DialogTitle>
-          <DialogDescription>Which model the agents use, and keys for skills.</DialogDescription>
+          <DialogDescription>Which model the agents use, and keys for skills. Keys are stored encrypted.</DialogDescription>
         </div>
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5 text-sm">
           {profile && (
@@ -195,6 +197,24 @@ export function SettingsDialog() {
               {skillSecrets.map(secretInput)}
             </section>
           )}
+
+          <section className="space-y-1">
+            <h3 className="font-medium">Request log</h3>
+            <label className={label} htmlFor="log-level">
+              Calls to outside services, written to the backend terminal and backend/logs/requests.log
+            </label>
+            <select id="log-level" className={field} value={logLevel} disabled={!!settings?.log_level_env}
+              onChange={(e) => setLogLevel(e.target.value as LogLevel)}>
+              <option value="DEBUG">Debug: every call and every retry attempt</option>
+              <option value="INFO">Info: every call</option>
+              <option value="WARNING">Warnings: failed or retried calls only</option>
+              <option value="OFF">Off</option>
+            </select>
+            {settings?.log_level_env && (
+              <p className="text-xs text-muted-foreground">Set to {settings.log_level_env} by AVI_LOG_LEVEL in the backend environment.</p>
+            )}
+          </section>
+
 
         </div>
         <div className="flex items-center gap-2 border-t px-5 py-3">

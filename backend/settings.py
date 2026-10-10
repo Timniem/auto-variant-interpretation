@@ -2,10 +2,17 @@
 
 Values are read from environment variables (and a backend/.env file) first,
 then from backend/.local/settings.json, which the Settings panel writes.
-That file holds secrets and is git-ignored.
+That file is git-ignored, and the API keys in it are encrypted (Fernet,
+AES-128-CBC with HMAC-SHA256). The encryption key comes from AVI_SECRET_KEY
+when set (any passphrase), else from backend/.local/secret.key, created on
+first use and readable only by its owner. Keep that key out of backups of the
+settings file: with both, the API keys can be read.
 """
 
+import base64
+import hashlib
 import json
+import logging
 import os
 import threading
 from copy import deepcopy
@@ -42,6 +49,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     },
     "secrets": {},
     "max_vcf_variants_for_agents": 5,
+    "log_level": "INFO",  # request log: DEBUG, INFO, WARNING or OFF (AVI_LOG_LEVEL overrides)
 }
 
 # Environment overrides for the default profile, handy for quick switching:
@@ -49,6 +57,58 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 _ENV_PROFILE_KEYS = {"LLM_PROVIDER": "provider", "LLM_MODEL": "model", "LLM_BASE_URL": "base_url"}
 
 _lock = threading.Lock()
+ENCRYPTED = "enc:v1:"  # prefix of an encrypted secret in the settings file
+KEY_PATH = SETTINGS_PATH.parent / "secret.key"
+log = logging.getLogger("avi.settings")
+_fernet_cache: Dict[str, Any] = {}
+
+
+def _fernet() -> Any:
+    """The cipher for stored secrets: from AVI_SECRET_KEY, else the key file (created once, mode 600)."""
+    from cryptography.fernet import Fernet
+
+    passphrase = os.environ.get("AVI_SECRET_KEY")
+    if passphrase:
+        key = base64.urlsafe_b64encode(hashlib.sha256(passphrase.encode()).digest())
+    else:
+        if not KEY_PATH.exists():
+            KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(Fernet.generate_key())
+        key = KEY_PATH.read_bytes().strip()
+    if key not in _fernet_cache:
+        _fernet_cache.clear()
+        _fernet_cache[key] = Fernet(key)
+    return _fernet_cache[key]
+
+
+def encrypt(value: str) -> str:
+    return ENCRYPTED + _fernet().encrypt(value.encode()).decode()
+
+
+def decrypt(value: str) -> Optional[str]:
+    """The plain secret; None when it cannot be decrypted (the key changed). Older plain values pass through."""
+    if not isinstance(value, str) or not value.startswith(ENCRYPTED):
+        return value
+    from cryptography.fernet import InvalidToken
+
+    try:
+        return _fernet().decrypt(value[len(ENCRYPTED):].encode()).decode()
+    except InvalidToken:
+        log.warning("a stored API key cannot be decrypted (AVI_SECRET_KEY or secret.key changed); enter it again")
+        return None
+
+
+def encrypt_stored() -> int:
+    """Encrypt any API keys still stored in plain text (from before encryption). Returns how many."""
+    with _lock:
+        stored = _read_file()
+        plain = {k: v for k, v in (stored.get("secrets") or {}).items() if isinstance(v, str) and not v.startswith(ENCRYPTED)}
+        if plain:
+            stored["secrets"].update({k: encrypt(v) for k, v in plain.items()})
+            _write_file(stored)
+        return len(plain)
 
 
 def _read_file() -> Dict[str, Any]:
@@ -64,8 +124,8 @@ def load() -> Dict[str, Any]:
     stored = _read_file()
     for profile_name, profile in stored.get("llm_profiles", {}).items():
         data["llm_profiles"].setdefault(profile_name, {}).update(profile)
-    data["secrets"].update(stored.get("secrets", {}))
-    for key in ("max_vcf_variants_for_agents",):
+    data["secrets"].update({k: v for k, v in ((k, decrypt(v)) for k, v in stored.get("secrets", {}).items()) if v})
+    for key in ("max_vcf_variants_for_agents", "log_level"):
         if key in stored:
             data[key] = stored[key]
 
@@ -89,13 +149,23 @@ def save(update: Dict[str, Any]) -> None:
         secrets = stored.setdefault("secrets", {})
         for name, value in (update.get("secrets") or {}).items():
             if value:
-                secrets[name] = value
+                secrets[name] = encrypt(value)
             else:
                 secrets.pop(name, None)
         if "max_vcf_variants_for_agents" in update:
             stored["max_vcf_variants_for_agents"] = int(update["max_vcf_variants_for_agents"])
-        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SETTINGS_PATH.write_text(json.dumps(stored, indent=2))
+        if update.get("log_level"):
+            stored["log_level"] = str(update["log_level"]).upper()
+        _write_file(stored)
+
+
+def _write_file(stored: Dict[str, Any]) -> None:
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_PATH.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(stored, indent=2))
+    tmp.replace(SETTINGS_PATH)
 
 
 def get_secret(name: Optional[str]) -> Optional[str]:
@@ -124,4 +194,6 @@ def public_view() -> Dict[str, Any]:
         "llm_profiles": data["llm_profiles"],
         "secrets": {name: bool(get_secret(name)) for name in sorted(names)},
         "max_vcf_variants_for_agents": data["max_vcf_variants_for_agents"],
+        "log_level": data["log_level"],
+        "log_level_env": os.environ.get("AVI_LOG_LEVEL") or None,
     }

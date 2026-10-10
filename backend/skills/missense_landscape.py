@@ -25,8 +25,10 @@ from .gnomad import GNOMAD_API
 from .protein_change import NAMES, THREE, parse_change
 from .uniprot_features import REGION_COLOURS, STRUCTURE_REGIONS, UNIPROT_JSON, parse_features
 
-MAX_CLINVAR = 5_000
-BATCH = 400
+MAX_CLINVAR = 40_000  # TTN, the largest, has about 30,000 ClinVar missense records
+BATCH = 500
+PAGE_TRIES = 3
+CLINVAR_BUDGET = 240.0  # seconds; later pages are skipped (and reported) rather than timing out the whole skill
 NEAR = 10
 
 GENE_QUERY = """
@@ -72,18 +74,55 @@ def clinvar_group(classification: str) -> str:
     return "vus"
 
 
-async def clinvar_missense(http: httpx.AsyncClient, gene: str) -> List[Dict[str, Any]]:
-    """ClinVar missense variants of the gene: change, classification, review stars."""
+async def _summary_page(http: httpx.AsyncClient, history: Dict[str, str], start: int) -> Dict[str, Any]:
+    """One page of ClinVar esummary records from the search history, tried a few times before giving up."""
+    error: Exception = SkillError("no attempt")
+    for attempt in range(PAGE_TRIES):
+        if attempt:
+            await asyncio.sleep(2.0 * attempt)
+        try:
+            payload = (await eutil(http, "esummary", db="clinvar", retstart=start, retmax=BATCH, retmode="json", **history)).json()
+        except (httpx.HTTPError, ValueError) as exc:
+            error = exc
+            continue
+        if isinstance(payload.get("result"), dict):
+            return payload["result"]
+        error = SkillError(str(payload.get("error") or payload.get("esummaryresult") or "no result"))  # e.g. a rate-limit message
+    raise error
+
+
+async def clinvar_missense(http: httpx.AsyncClient, gene: str, budget: float = CLINVAR_BUDGET) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """ClinVar missense variants of the gene (change, classification, review stars) and how many records were read.
+
+    The search is kept on NCBI's history server and the summaries are paged from it, so no list of ids
+    travels in the URL. A page that keeps failing is skipped and the rest still load; `info` says how many
+    of the records came through, so a partial plot is labelled as such instead of silently thinning out.
+    """
     found = (await eutil(http, "esearch", db="clinvar", term=f'{gene}[gene] AND "missense variant"[molecular consequence]',
-                         retmax=MAX_CLINVAR, retmode="json")).json()
-    ids = found.get("esearchresult", {}).get("idlist", [])
-    out = []
+                         usehistory="y", retmax=0, retmode="json")).json().get("esearchresult", {})
+    total = int(found.get("count") or 0)
+    history = {"WebEnv": found.get("webenv", ""), "query_key": found.get("querykey", "")}
+    if total and not history["WebEnv"]:
+        raise SkillError("ClinVar search returned no history")
+    wanted = min(total, MAX_CLINVAR)
+    info = {"total": total, "wanted": wanted, "read": 0, "failed_pages": 0, "out_of_time": False}
+    out: List[Dict[str, Any]] = []
     pause = 0.0 if settings.get_secret("NCBI_API_KEY") else 0.35  # NCBI allows 3 requests/s without a key
-    for i in range(0, len(ids), BATCH):
-        if i:
+    deadline = asyncio.get_running_loop().time() + budget
+    for start in range(0, wanted, BATCH):
+        if asyncio.get_running_loop().time() > deadline:
+            info["out_of_time"] = True
+            break
+        if start:
             await asyncio.sleep(pause)
-        result = (await eutil(http, "esummary", db="clinvar", id=",".join(ids[i:i + BATCH]), retmode="json")).json().get("result", {})
-        for uid in result.get("uids", []):
+        try:
+            result = await _summary_page(http, history, start)
+        except Exception:
+            info["failed_pages"] += 1
+            continue
+        uids = result.get("uids", [])
+        info["read"] += len(uids)
+        for uid in uids:
             doc = result.get(uid, {})
             genes = {g.get("symbol") for g in doc.get("genes", [])}
             change = protein_change(doc.get("title", ""))
@@ -93,7 +132,23 @@ async def clinvar_missense(http: httpx.AsyncClient, gene: str) -> List[Dict[str,
             out.append({"id": doc.get("accession") or uid, "ref": change[0], "pos": change[1], "alt": change[2],
                         "classification": germline.get("description") or "not provided",
                         "stars": review_stars(germline.get("review_status")), "group": clinvar_group(germline.get("description"))})
-    return out
+    if wanted and not info["read"]:
+        raise SkillError(f"none of the {wanted} ClinVar records could be read")
+    return out, info
+
+
+def clinvar_gap(info: Dict[str, Any]) -> Optional[str]:
+    """A note when not every ClinVar missense record made it into the plot, with the reason."""
+    if not info or info["read"] >= info["total"]:
+        return None
+    why = []
+    if info["total"] > info["wanted"]:
+        why.append(f"capped at {info['wanted']:,}")
+    if info["failed_pages"]:
+        why.append(f"{info['failed_pages']} page(s) of {BATCH} failed at NCBI")
+    if info["out_of_time"]:
+        why.append("time ran out")
+    return f"ClinVar incomplete: {info['read']:,} of {info['total']:,} missense records loaded ({', '.join(why) or 'NCBI returned fewer'})"
 
 
 async def gnomad_missense(http: httpx.AsyncClient, gene: str) -> List[Dict[str, Any]]:
@@ -134,7 +189,7 @@ class MissenseLandscape(Skill):
     toolbox = True
     applies_to = ["protein"]
     needs = ["ensembl_vep"]
-    timeout = 120.0
+    timeout = 300.0
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         gene = ctx.annotations.get("gene")
@@ -147,8 +202,13 @@ class MissenseLandscape(Skill):
         clinvar, gnomad, entry = await asyncio.gather(clinvar_missense(http, gene), gnomad_missense(http, gene),
                                                       self._uniprot(http, ctx.annotations.get("uniprot")), return_exceptions=True)
         if isinstance(clinvar, Exception):
-            notes.append(f"ClinVar unavailable ({clinvar.__class__.__name__})")
-            clinvar = []
+            notes.append(f"ClinVar unavailable ({clinvar.__class__.__name__}: {clinvar})")
+            clinvar, clinvar_info = [], None
+        else:
+            clinvar, clinvar_info = clinvar
+            gap = clinvar_gap(clinvar_info)
+            if gap:
+                notes.append(gap)
         if isinstance(gnomad, Exception):
             notes.append(f"gnomAD unavailable ({gnomad.__class__.__name__}: {gnomad})")
             gnomad = []
@@ -192,7 +252,8 @@ class MissenseLandscape(Skill):
                                        "label": f"{_label(v)} AF {v['af']:.2g} (AC {v['ac']})"} for v in gnomad]})
         views = [View(kind="lollipop", title=f"Missense variants in {gene}",
                       caption=f"ClinVar above the axis (height = review stars + 1), gnomAD v4 below (longer = more common); "
-                              f"{label} marked. Legend entries toggle a group; uncertain ClinVar variants start hidden.",
+                              f"{label} marked. Legend entries toggle a group; uncertain ClinVar variants start hidden."
+                              + "".join(f" {n}." for n in notes),
                       data={"length": length, "mark": pos, "domains": domains, "series": series,
                             "y_labels": {"up": "ClinVar stars + 1", "down": "gnomAD AF"}})]
 
@@ -233,7 +294,7 @@ class MissenseLandscape(Skill):
                                    display=str(len(same_change)), direction="pathogenic", acmg="PS1",
                                    threshold="same amino-acid change already pathogenic supports PS1 if the nucleotide change differs"))
         data = {"gene": gene, "clinvar_counts": {"plp": len(plp), "blb": len(blb), "other": len(clinvar) - len(plp) - len(blb)},
-                "gnomad_missense": len(gnomad), "same_change": same_change, "same_residue": same_residue,
+                "clinvar_records": clinvar_info, "gnomad_missense": len(gnomad), "same_change": same_change, "same_residue": same_residue,
                 "plp_near": plp_near, "blb_near": blb_near, "common_gnomad_near": common_near}
         links = [f"https://www.ncbi.nlm.nih.gov/clinvar/?term={gene}%5Bgene%5D",
                  f"https://gnomad.broadinstitute.org/gene/{gene}?dataset=gnomad_r4"]

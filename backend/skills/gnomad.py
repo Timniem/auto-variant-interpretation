@@ -29,6 +29,8 @@ def _af(ac: int, an: int) -> Optional[float]:
 
 class Gnomad(Skill):
     name = "gnomad"
+    source_name = "gnomAD"
+    source_version = "gnomAD v4.1 (gnomad_r4)"
     description = (
         "Look up how common the variant is in the general population (gnomAD v4 exomes and genomes): "
         "allele count, allele number, allele frequency and homozygotes. Absence or a very low frequency "

@@ -45,7 +45,6 @@ class EsmInverseFolding(Skill):
         "at this position when inverse folding the backbone. Context only, not ACMG evidence."
     )
     required_secrets = [biohub.SECRET]
-    optional_secrets = ["ESM3_MODEL"]
     required_packages = biohub.PACKAGES
     toolbox = True
     applies_to = ["missense"]
@@ -67,11 +66,17 @@ class EsmInverseFolding(Skill):
         lo, hi = max(1, pos - HALF), min(len(af_seq), pos + HALF)
         native = af_seq[lo - 1:hi]
 
-        seq_lp, struct_lp, designs = await asyncio.gather(
+        seq_lp, struct_lp, folded = await asyncio.gather(
             asyncio.to_thread(biohub.esm3_log_probs, None, af_seq, pos, lo, hi),
             asyncio.to_thread(biohub.esm3_log_probs, pdb, af_seq, pos, lo, hi),
             asyncio.to_thread(biohub.inverse_fold, pdb, lo, hi, SAMPLES),
+            return_exceptions=True,
         )
+        for r in (seq_lp, struct_lp):
+            if isinstance(r, BaseException):
+                raise r
+        # Without designs the structure-conditioned score still stands; say why the designs are missing.
+        designs, if_model, if_error = ([], None, str(folded)) if isinstance(folded, BaseException) else (*folded, None)
         seq_llr, struct_llr = dict(biohub.ranked_llr(seq_lp, ref)), biohub.ranked_llr(struct_lp, ref)
         s_alt, q_alt = dict(struct_llr)[alt], seq_llr[alt]
         at_site = [d[pos - lo] if len(d) > pos - lo else "-" for d in designs]
@@ -84,9 +89,12 @@ class EsmInverseFolding(Skill):
 
         designed = ", ".join(f"{aa} ×{at_site.count(aa)}" for aa in sorted(set(at_site), key=lambda a: -at_site.count(a)))
         summary = (f"With the AlphaFold backbone of residues {lo}-{hi}, ESM3's LLR for {label} is {s_alt:.2f}, vs "
-                   f"{q_alt:.2f} from sequence alone ({'the structure makes the mutant less likely' if s_alt < q_alt - 1 else 'the structure adds little'}). "
-                   f"Inverse folding the backbone {len(designs)} times puts {designed} at {pos} "
-                   f"(wildtype {ref} in {count(ref)}, mutant {alt} in {count(alt)}); mean sequence recovery {sum(rec) / len(rec):.0f}%.")
+                   f"{q_alt:.2f} from sequence alone ({'the structure makes the mutant less likely' if s_alt < q_alt - 1 else 'the structure adds little'}). ")
+        if designs:
+            summary += (f"Inverse folding the backbone {len(designs)} times puts {designed} at {pos} "
+                        f"(wildtype {ref} in {count(ref)}, mutant {alt} in {count(alt)}); mean sequence recovery {sum(rec) / len(rec):.0f}%.")
+        else:
+            summary += f"Inverse folding was not available: {if_error}"
         if site_plddt is not None and site_plddt < 70:
             summary += f" AlphaFold pLDDT here is only {site_plddt:.0f}, so the backbone is uncertain."
 
@@ -96,25 +104,28 @@ class EsmInverseFolding(Skill):
         rows += [{"name": f"Design {i + 1}", "seq": d[start - lo:end - lo + 1], "identity": round(r, 1)}
                  for i, (d, r) in enumerate(zip(designs, rec))]
         views = [
-            View(kind="bars", title=f"ESM3 with structure: LLR of every substitution at {NAMES[ref]}{pos}",
+            View(kind="bars", title=f"ESM3 with structure: LLR of every amino acid at {NAMES[ref]}{pos}",
                  caption=f"log p(substitute) - log p({ref}) with residue {pos} masked, given residues {lo}-{hi} and their "
-                         f"AlphaFold backbone; {alt} (this variant) highlighted.",
-                 data={"items": [{"label": aa, "value": round(v, 3), "highlight": aa == alt} for aa, v in struct_llr],
+                         f"AlphaFold backbone; {alt} (this variant) in orange, {ref} (the wildtype, LLR 0) in blue.",
+                 data={"items": biohub.llr_bars(struct_llr, ref, alt),
                        "y_label": "LLR"}),
-            View(kind="alignment", title=f"Sequences ESM3 designs for the backbone around {pos}",
-                 caption=f"Inverse folding of the AlphaFold backbone of residues {lo}-{hi}; column {pos} highlighted. "
-                         "Dots mean the native residue. % = sequence recovery over the whole window.",
-                 data={"start": start, "mark": pos, "wildtype": ref, "mutant": alt, "rows": rows}),
         ]
+        if designs:
+            views.append(View(kind="alignment", title=f"Sequences ESM3 designs for the backbone around {pos}",
+                              caption=f"Inverse folding ({if_model}) of the AlphaFold backbone of residues {lo}-{hi}; column {pos} "
+                                      "highlighted. Dots mean the native residue. % = sequence recovery over the whole window.",
+                              data={"start": start, "mark": pos, "wildtype": ref, "mutant": alt, "rows": rows}))
         scores = [
             Score(tool="ESM3 + AlphaFold backbone", name="structure-conditioned LLR", value=round(s_alt, 3),
                   display=f"{s_alt:.2f} (sequence only {q_alt:.2f})",
                   threshold="more negative = less compatible with the fold; no calibrated cut-off"),
-            Score(tool="ESM3 inverse folding", name=f"designs with wildtype {ref}", value=count(ref), display=count(ref),
-                  threshold="the backbone favours the wildtype residue when most designs recover it"),
         ]
+        if designs:
+            scores.append(Score(tool="ESM3 inverse folding", name=f"designs with wildtype {ref}", value=count(ref), display=count(ref),
+                                threshold="the backbone favours the wildtype residue when most designs recover it"))
         data: Dict[str, Any] = {"window": [lo, hi], "llr_structure": s_alt, "llr_sequence": q_alt,
                                 "llr_structure_all": dict(struct_llr), "designed_at_site": at_site, "recovery": rec,
-                                "plddt_at_site": site_plddt, "model": entry.get("entryId")}
+                                "plddt_at_site": site_plddt, "model": entry.get("entryId"),
+                                "inverse_fold_model": if_model, "inverse_fold_error": if_error}
         links: List[str] = ["https://biohub.ai/esm/protein/about", f"https://alphafold.ebi.ac.uk/entry/{ctx.annotations.get('uniprot')}"]
         return self.ok(self.evidence(summary, data, links, scores, views))

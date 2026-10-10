@@ -64,6 +64,15 @@ class AcmgRulesTests(unittest.TestCase):
         out = apply_rules(ctx(["frameshift_variant"], mechanism=False), [result("pvs1_helper", {**pvs1, "lof_mechanism": False})])
         self.assertNotIn("PVS1", codes(out))
 
+    def test_pvs1_names_the_mechanism_source_and_flags_constraint_only(self):
+        pvs1 = result("pvs1_helper", {"applies": True, "strength": "very_strong", "lof_mechanism": True, "consequence": "stop_gained"})
+        for source, flagged in (("Gene2Phenotype", False), ("ClinVar", False), ("gnomAD constraint", True)):
+            c = ctx(["stop_gained"])
+            c.annotations["gene_context"]["lof_source"] = source
+            crit = next(x for x in apply_rules(c, [pvs1])["criteria"] if x["code"] == "PVS1")
+            self.assertIn(f"per {source}", crit["rationale"])
+            self.assertEqual(bool(crit["departure"]), flagged, source)
+
     def test_population_thresholds(self):
         common = apply_rules(ctx(["missense_variant"]), [result("gnomad", {"found": True, "ac": 9000, "af": 0.08, "faf95": 0.07})])
         self.assertEqual(codes(common), {"BA1": "stand_alone"})

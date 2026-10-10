@@ -1,21 +1,29 @@
 """Saved jobs: every finished job is written to disk so its results can be
 reopened later, also after a restart (the sidebar history).
 
-One JSON file per job in backend/.local/history/ (AVI_HISTORY_DIR overrides),
-next to the settings file and, like it, git-ignored.
+One file per job in backend/.local/history/ (AVI_HISTORY_DIR overrides),
+next to the settings file and, like it, git-ignored. A job holds what was read
+from the VCF (variants, genes, results), so each file is encrypted with the same
+key as the API keys (settings.encrypt: AVI_SECRET_KEY, else .local/secret.key)
+and written with mode 600. Files saved before encryption are encrypted at
+startup (encrypt_stored). A file that cannot be decrypted (the key changed) is
+skipped, with a warning in the backend log.
 """
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import settings
 from settings import SETTINGS_PATH
 
 HISTORY_DIR = Path(os.environ.get("AVI_HISTORY_DIR", SETTINGS_PATH.parent / "history"))
 MAX_LISTED = 200
 _ID = re.compile(r"^[0-9a-f]{12}$")
+log = logging.getLogger("avi.history")
 
 
 def _path(job_id: str) -> Optional[Path]:
@@ -26,10 +34,30 @@ def save(record: Dict[str, Any]) -> None:
     path = _path(record["id"])
     if not path:
         return
+    _write(path, json.dumps(record, default=str))
+
+
+def _write(path: Path, text: str) -> None:
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, default=str))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(settings.encrypt(text))
     tmp.replace(path)
+
+
+def _read(path: Path) -> Optional[str]:
+    """The JSON text of a saved job, decrypted; None when the key changed. Older plain files pass through."""
+    raw = path.read_text()
+    if not raw.startswith(settings.ENCRYPTED):
+        return raw
+    from cryptography.fernet import InvalidToken
+
+    try:
+        return settings._fernet().decrypt(raw[len(settings.ENCRYPTED):].encode()).decode()
+    except InvalidToken:
+        log.warning("saved job %s cannot be decrypted (AVI_SECRET_KEY or secret.key changed); skipped", path.stem)
+        return None
 
 
 def load(job_id: str) -> Optional[Dict[str, Any]]:
@@ -37,7 +65,8 @@ def load(job_id: str) -> Optional[Dict[str, Any]]:
     if not path or not path.exists():
         return None
     try:
-        return json.loads(path.read_text())
+        text = _read(path)
+        return json.loads(text) if text is not None else None
     except (OSError, ValueError):
         return None
 
@@ -73,3 +102,21 @@ def listing() -> List[Dict[str, Any]]:
         if record:
             out.append(entry(record))
     return sorted(out, key=lambda e: e.get("created_at") or 0, reverse=True)
+
+
+def encrypt_stored() -> int:
+    """Encrypt saved jobs still in plain text (from before encryption). Returns how many."""
+    if not HISTORY_DIR.exists():
+        return 0
+    count = 0
+    for path in HISTORY_DIR.glob("*.json"):
+        try:
+            raw = path.read_text()
+            if raw.startswith(settings.ENCRYPTED) or not _ID.match(path.stem):
+                continue
+            json.loads(raw)  # only valid jobs
+            _write(path, raw)
+            count += 1
+        except (OSError, ValueError):
+            continue
+    return count

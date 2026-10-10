@@ -37,7 +37,7 @@ set"; `RULES["framework"]` is the default):
 |---|---|---|
 | BA1 / BS1 | gnomAD v4 grpmax FAF95 (or AF) ≥ 5% / ≥ 0.1% (dominant, X-linked) or 0.5% (recessive, unknown) | ACMG 2015 (BS1 cut-off is generic, flagged) |
 | PM2 | absent from gnomAD, or AF ≤ 0.001% (≤ 0.01% for recessive genes; flagged for dominant); not with hemizygous carriers in an X-linked gene. Supporting (`clingen`) or moderate (`acmg2015`) | ClinGen SVI PM2 2020 / ACMG 2015 |
-| PVS1 | the PVS1 helper's strength when loss of function is a mechanism (flagged when that rests on gnomAD constraint alone); one step lower when unclear (flagged); not when it is not | ACMG 2015, Abou Tayoun 2018 |
+| PVS1 | the PVS1 helper's strength when loss of function is a mechanism (the rationale names the source; flagged when that rests on gnomAD constraint alone); one step lower when unclear (flagged); not when it is not | ACMG 2015, Abou Tayoun 2018 |
 | PP3 / BP4, once | missense: REVEL (else CADD) levels; any variant: SpliceAI ≥ 0.2 for PP3, ≤ 0.1 for BP4; no PP3 on top of PVS1 | ACMG 2015 ("used only once"), Pejaver 2022, Walker 2023 |
 | PS3 / BS3, once | strongest of: a calibrated MaveDB assay of this variant; papers with a functional study (supporting, since assay validation cannot be checked from an abstract) | ACMG 2015, Brnich 2019 |
 | PS4 | two or more unrelated affected patients across the papers, de novo probands excluded, if PM2 is met: moderate | ACMG 2015 note 2 |
@@ -51,6 +51,29 @@ ClinVar's own classification of the variant is shown under ours and is not
 counted (ClinGen SVI retired PP5/BP6, Biesecker 2018). When a reviewed ClinVar
 call (2+ stars, no conflicts) points another way, the result says so and asks
 to review the submissions.
+
+LOVD's entries for the variant are shown the same way, not counted. The `lovd`
+skill searches the Global Variome shared LOVD (databases.lovd.nl/shared; fixed,
+not a setting). For each entry it shows the clinical classification
+(pathogenic, likely pathogenic, VUS, likely benign, benign, with suffixes such as
+"(dominant)") and its method (ACMG, ENIGMA, curator, ...), plus the variant
+effect the submitter reported and the curator concluded (+, +?, ?, -?, -), how
+often it was reported, the owner and dates.
+
+Two public LOVD3 pages are read:
+- the REST API, `{base}/api/rest.php/variants/{GENE}?search_position=g.…&show_variant_effect=1&format=application/json`
+  (and a search on the c. of the MANE transcript), for the entries, positions on
+  both builds and the effects;
+- the variant listing the website shows, `{base}/variants/in_gene?search_geneid="GENE"&search_VariantOnTranscript/DNA="c.…"`,
+  for the `VariantOnGenome/ClinicalClassification` and `/Method` columns, which
+  the REST API leaves out. Rows join on the entry id. When a database has no
+  such column, or the page can't be read, the card falls back to the effects.
+
+Positions are searched on the database's own build (the shared LOVD is hg19):
+a GRCh38 variant is found through its c. on the MANE transcript, or its GRCh37
+position when the input was lifted from GRCh37, and every hit is checked against
+the variant before it counts. The card shows the classifications (entries on
+hover, amber when they conflict); the report lists every entry with its link.
 
 Criteria that need case data or curation (PM3/BP2, BS4, PP4, BS2,
 PM1, BP3, BP5, BP7) are listed as not evaluated. Literature
@@ -84,6 +107,38 @@ Every finished job is saved on the backend (one JSON file per job in
 history, newest first, with its gene, protein change and class. Clicking one
 reopens it exactly as it ran, also after a restart, and the Toolbox works on it
 again. `GET /history` lists them and `DELETE /history/{job_id}` removes one.
+**Failed tools** (a public service such as Ensembl briefly down) are listed at
+the top of the variant card, each with a Rerun button (and Rerun all). A rerun
+also reruns failed tools it depends on or that depend on it, runs tools that
+were skipped for lack of input (no gene without VEP), and rescores the variant;
+the papers and the model's review are kept as they were.
+`POST /jobs/{job_id}/variants/{variant_id}/rerun` with `{"skills": [...]}`
+(empty: all failed).
+
+When **Ensembl's sequence service** is down, reference bases for normalization
+and the PVS1 helper's coding sequence come from the UCSC Genome Browser API
+(same GRCh38/GRCh37 genome; the CDS is assembled from the Ensembl exon
+coordinates, and the PVS1 steps say so), and the protein sequence from UniProt.
+
+The card names the **reference transcript** of the c. and p. notation: the MANE
+Select transcript (RefSeq NM_ and Ensembl ENST, same sequence) when there is one;
+otherwise the transcript VEP picked and why, flagged as not MANE Select.
+
+**VCF upload** (the file button in the input, `.vcf` or `.vcf.gz`) interprets at
+most the first 100 variants, three at a time; with more, a warning says only the
+first 100 are used (this app is for in-depth interpretation, not bulk
+prediction). The result is a ranked list, most pathogenic first (by class, then
+ClinGen points). Next to the class, the list shows what decided it under the
+selected rule set: the points for ClinGen points (BA1 when that overrides them),
+or the criteria met for the combining-rule sets, where the class does not follow
+from points. Clicking a variant opens its full result, and the Toolbox
+follows the opened variant. One variant failing does not stop the others.
+
+A job keeps running on the server when you open another one or start a new
+variant: it stays at the top of the history as "Scoring", a note above the
+results says it is still running (Open or Cancel), and it is saved when it
+finishes. `POST /jobs/{job_id}/cancel` stops a job; removing a running job from
+the history cancels it.
 
 - **Score** gives the verdict and what is behind it: the class, an evidence summary, every tool's raw
   score (REVEL, CADD, AlphaMissense, SpliceAI, SIFT, PolyPhen-2, gnomAD, ClinVar, PubMed) against its
@@ -98,7 +153,58 @@ again. `GET /history` lists them and `DELETE /history/{job_id}` removes one.
   landscape, conservation across species, UniProt features, and AlphaGenome
   REF vs ALT tracks. Tools that do not fit the variant (a missense tool on a splice
   variant, the PVS1 helper on a missense) are greyed out with the reason; `applies_to`
-  on a skill and `registry.not_applicable` decide this.
+  on a skill and `registry.not_applicable` decide this. Tools that already ran while
+  scoring (gene context, PVS1 helper, MaveDB) show that result instead of calling again.
+
+### Request log
+
+Every call to an outside service is logged on one line: service, method, URL, status, time taken,
+retries (with the outcome of each attempt) and the error, if any. Lines go to the backend terminal and to
+`backend/logs/requests.log`, which rotates at 5 MB and keeps three old files (`AVI_LOG_DIR` moves it).
+API keys, tokens and passwords in URLs are written as `***`.
+
+```
+2026-10-09 12:03:39 WARNING ensembl  GET  -  4953 ms  retries=2 (URLError > URLError > URLError)  https://rest.ensembl.org/variation/human/rs80357906  error=URLError: ...
+2026-10-09 12:03:41 INFO    ncbi     GET  200 312 ms  retries=0  https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=clinvar&term=...&api_key=***
+```
+
+This covers the skills' httpx client, the urllib calls in normalization (VariantValidator, Ensembl, UCSC),
+the LLM requests and the Biohub SDK calls (logged per call, since the SDK makes its own requests).
+The level is set under Request log in Settings, or with `AVI_LOG_LEVEL`, which wins:
+`DEBUG` (every call and every retried attempt), `INFO` (every call, the default), `WARNING` (failed or
+retried calls only) or `OFF`.
+
+### Sources and report
+
+Every ACMG criterion lists the records it rests on: the gnomAD variant page, the ClinVar records for PS1/PM5,
+the MaveDB score set, the PubMed papers, the ClinGen, Gene2Phenotype or gnomAD page behind the PVS1 mechanism.
+Each one shows the data release and when it was accessed. The registry stamps every tool result with the
+access time (UTC) and the release from the skill's `data_version`: the Ensembl release from `/info/data`, the
+ClinVar update date from E-utilities `einfo` (both cached for 12 hours), or a fixed `source_version` such as
+gnomAD v4.1. A release that could not be looked up shows as "not reported".
+
+**Report** under the class badge opens `GET /jobs/{id}/variants/{variant_id}/report`, a standalone HTML page
+(add `?download=true` to save it). It has tabs for the three rule sets, every criterion with its sources, the
+literature, the predictor scores and a filterable table of all sources. **Print / PDF** opens the browser's print
+dialog with print styles, so you can save it as a PDF. **Sources CSV** and **Result JSON** download the data.
+Results scored before this change have no sources until they are rescored.
+
+### Local use and data security
+
+The app is meant to run on your own computer: there is no sign-in, and the backend (uvicorn) and the
+frontend (Vite) listen on localhost only, so other machines cannot reach them. Keep it that way; anyone who
+can open the app can change Settings and read saved results.
+
+API keys entered in Settings are stored encrypted in `backend/.local/settings.json`, and every saved job in
+`backend/.local/history/` (the variants, genes and results read from a VCF, and the file name) is encrypted
+the same way, with owner-only file permissions. The encryption key is `AVI_SECRET_KEY` (any passphrase) when
+set, else `backend/.local/secret.key`, created on first start with owner-only permissions. Keys and jobs saved
+before encryption are encrypted on the next start; a job that can't be decrypted because the key changed is
+skipped. The uploaded VCF itself is not kept (a large upload passes through a temporary file that is removed after reading). This protects copied or backed-up files; anyone who
+can read both the data and the key file can still read them, so for real protection set `AVI_SECRET_KEY` from
+outside the machine's disk (e.g. typed in when starting the backend) and keep `.local/` out of backups you
+share. The request log (`backend/logs/`) holds the URLs of database calls, which include variant positions but
+never keys; set the log level to Off or Warnings if that matters.
 
 ## Choosing a model
 
@@ -141,10 +247,15 @@ optional and raise NCBI rate limits.
 Three more run before the agents and also appear in the Toolbox. None needs a key.
 
 - `gene_context`: gnomAD v4 gene constraint (LOEUF, pLI, missense Z), ClinGen
-  dosage (haploinsufficiency score) and gene-disease validity, and Monarch
-  causal gene-disease links. From these it decides whether loss of function is
-  the likely disease mechanism and stores that for `pvs1_helper`. The two
-  ClinGen files are downloaded once and cached for a day.
+  dosage (haploinsufficiency score) and gene-disease validity, Monarch causal
+  gene-disease links and the Gene2Phenotype disease mechanism. It decides
+  whether loss of function is a disease mechanism from the first source that
+  establishes it: ClinGen dosage (HI 3, or 30 recessive), an established
+  recessive disease, Gene2Phenotype "loss of function" (moderate or better),
+  at least 3 ClinVar P/LP nonsense or frameshift variants in the gene (1+ star),
+  and only then gnomAD constraint (flagged in PVS1). The source is stored for
+  `pvs1_helper` and named in the PVS1 rationale. The ClinGen and Gene2Phenotype
+  files are downloaded once and cached for a day.
 - `mavedb_functional`: looks the SNV up in the ClinGen Allele Registry, then
   asks MaveDB for every assay that measured it (or the same amino-acid change),
   and classifies the score with the assay's primary calibration. A calibrated
@@ -236,14 +347,27 @@ labels by `explain()`; add an entry there when a new tool or score appears.
     structure (compared with sequence alone), and redesigns the sequence for
     the backbone four times, shown as an alignment: whether the designs keep
     the wildtype residue, and how much native sequence they recover.
-    `ESM3_MODEL` in Settings picks another ESM3 model (default `esm3-open`).
+    Only BIOHUB_API_KEY is needed: the score uses `esm3-open`. Biohub's
+    inverse_fold endpoint only runs on the larger ESM3 models (esm3-medium-2024-08,
+    esm3-small-2024-08, esm3-large-2024-03, ...), which many keys can't use. The
+    first of those your key may use designs the sequences; when none is
+    available, the designs are decoded in the app from `esm3-open`'s
+    structure-conditioned logits instead (8 rounds of unmasking the positions it
+    is most sure of, sampling at temperature 0.7, as ESM3's own iterative
+    decoding does). The alignment caption names which was used. If inverse
+    folding fails altogether, the structure-conditioned score is still shown,
+    with the reason the designs are missing.
 - `missense_landscape`: all ClinVar missense variants of the gene (NCBI
   E-utilities) above the axis, coloured by classification, and gnomAD v4
   missense below it, as a Plotly lollipop plot with the UniProt domains on the
   axis. Counts what is near the residue: the same amino-acid change already
   pathogenic (PS1 context), another pathogenic missense at the residue (PM5),
   pathogenic and benign missense within 10 residues (PM1), and gnomAD missense
-  nearby. Large genes take a few NCBI requests; an `NCBI_API_KEY` speeds it up.
+  nearby. ClinVar records are paged from NCBI's search history in pages of
+  500 (up to 40,000, enough for TTN); a page that keeps failing is skipped
+  and the plot caption and summary say "ClinVar incomplete: X of Y loaded"
+  with the reason. Large genes take many NCBI requests; an `NCBI_API_KEY`
+  speeds it up and avoids NCBI's rate limit.
 - `conservation`: for missense changes, Ensembl Compara orthologues in a
   panel from chimpanzee to yeast aligned to the human protein, shown as an
   alignment window around the residue (which species keep the wildtype,
