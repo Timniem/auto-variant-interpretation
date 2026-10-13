@@ -57,6 +57,8 @@ export function SettingsDialog() {
   const [profile, setProfile] = useState<LlmProfile | null>(null)
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({})
   const [logLevel, setLogLevel] = useState<LogLevel>('INFO')
+  const [contact, setContact] = useState('')
+  const [cacheHours, setCacheHours] = useState(4)
   const [status, setStatus] = useState<string>('')
 
   const load = async () => {
@@ -66,6 +68,8 @@ export function SettingsDialog() {
       setSkills(sk)
       setProfile(s.llm_profiles.default)
       setLogLevel(s.log_level)
+      setContact(s.contact_email ?? '')
+      setCacheHours(s.http_cache_hours ?? 4)
       setStatus('')
     } catch (e) {
       setStatus(`Backend not reachable: ${(e as Error).message}`)
@@ -81,7 +85,8 @@ export function SettingsDialog() {
     setStatus('Saving…')
     try {
       const secrets = Object.fromEntries(Object.entries(secretDrafts).filter(([, v]) => v.trim()))
-      await api.saveSettings({ llm_profiles: { default: profile }, secrets, log_level: logLevel })
+      await api.saveSettings({ llm_profiles: { default: profile }, secrets, log_level: logLevel,
+        contact_email: contact, http_cache_hours: Math.max(0, cacheHours) })
       setSecretDrafts({})
       window.dispatchEvent(new Event('skills-changed'))  // a new key can make Toolbox tools available
       await load()
@@ -108,6 +113,8 @@ export function SettingsDialog() {
     </div>
   )
 
+  const optional = skills.filter((s) => s.optional)
+  const llmProblem = settings?.llm_status?.default ?? null
   const skillSecrets = [...new Set(skills.flatMap((s) => [...s.required_secrets, ...s.optional_secrets]))]
 
   return (
@@ -164,32 +171,50 @@ export function SettingsDialog() {
             </section>
           )}
 
-          <section className="space-y-2">
-            <h3 className="font-medium">Skills</h3>
-            <div className="grid gap-2 sm:grid-cols-2">
-            {skills.map((s) => (
-              <div key={s.name} className="rounded-md border p-2">
-                <div className="flex items-center gap-2" title={s.description}>
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${s.available ? 'bg-emerald-500' : 'bg-zinc-400'}`}
-                    aria-label={s.available ? 'available' : 'not configured'}
-                  />
-                  <span className="font-mono text-xs">{s.name}</span>
-                  {s.prefetchable && <span className="ml-auto text-[10px] text-muted-foreground">prefetch</span>}
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground line-clamp-2">{s.description}</p>
-                {s.missing_secrets.length > 0 && (
-                  <p className="mt-1 text-xs">Needs {s.missing_secrets.join(', ')}</p>
-                )}
-                {s.missing_packages.length > 0 && (
-                  <p className="mt-1 text-xs">
-                    Needs <code className="font-mono">pip install -U {s.missing_packages.map((r) => `"${r}"`).join(' ')}</code>
-                  </p>
-                )}
-              </div>
-            ))}
-            </div>
-          </section>
+          {settings && (
+            <section className="space-y-2">
+              <h3 className="font-medium">
+                Optional skills
+                <InfoTip label="About optional skills"
+                  text="Skills that work only after extra setup: a model, an API key, an extra Python package or a local data file. All other skills are always on." />
+              </h3>
+              <ul className="divide-y rounded-md border">
+                <li className="px-3 py-2" title="An LLM summarises the papers LitVar2 links to the variant, using the model set above.">
+                  <div className="flex items-center gap-2">
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${llmProblem ? 'bg-zinc-400' : 'bg-emerald-500'}`} aria-hidden />
+                    <span className="text-xs">Literature summary (LLM)</span>
+                    <span className={`ml-auto text-xs ${llmProblem ? 'text-muted-foreground' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                      {llmProblem ? 'Not active' : 'Active'}
+                    </span>
+                  </div>
+                  {llmProblem && <p className="mt-1 pl-4 text-xs text-muted-foreground">Needs a working model above: {llmProblem}</p>}
+                </li>
+                {optional.map((s) => {
+                  const active = s.available && s.missing_files.length === 0
+                  return (
+                    <li key={s.name} className="px-3 py-2" title={s.description}>
+                      <div className="flex items-center gap-2">
+                        <span className={`h-2 w-2 shrink-0 rounded-full ${active ? 'bg-emerald-500' : 'bg-zinc-400'}`} aria-hidden />
+                        <span className="font-mono text-xs">{s.name}</span>
+                        <span className={`ml-auto text-xs ${active ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}>
+                          {active ? 'Active' : 'Not active'}
+                        </span>
+                      </div>
+                      {!active && (
+                        <div className="mt-1 space-y-0.5 pl-4 text-xs text-muted-foreground">
+                          {s.missing_secrets.length > 0 && <p>Needs {s.missing_secrets.join(', ')} (Skill keys below)</p>}
+                          {s.missing_packages.length > 0 && (
+                            <p>Needs <code className="font-mono">pip install -U {s.missing_packages.map((r) => `"${r}"`).join(' ')}</code></p>
+                          )}
+                          {s.missing_files.map((f) => <p key={f}>Needs {f}</p>)}
+                        </div>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
 
           {skillSecrets.length > 0 && (
             <section className="space-y-1">
@@ -197,6 +222,18 @@ export function SettingsDialog() {
               {skillSecrets.map(secretInput)}
             </section>
           )}
+
+          <section className="space-y-1">
+            <h3 className="font-medium">Public services</h3>
+            <label className={label} htmlFor="contact-email">
+              Contact e-mail, sent in the User-Agent so services such as LOVD, NCBI and Ensembl can reach you instead of blocking
+            </label>
+            <input id="contact-email" type="email" className={field} value={contact} placeholder="name@institute.org"
+              onChange={(e) => setContact(e.target.value)} />
+            <label className={label} htmlFor="cache-hours">Hours an answer is reused before asking the service again (0 turns it off)</label>
+            <input id="cache-hours" type="number" min={0} step={1} className={field} value={cacheHours}
+              onChange={(e) => setCacheHours(Number(e.target.value))} />
+          </section>
 
           <section className="space-y-1">
             <h3 className="font-medium">Request log</h3>
@@ -211,7 +248,7 @@ export function SettingsDialog() {
               <option value="OFF">Off</option>
             </select>
             {settings?.log_level_env && (
-              <p className="text-xs text-muted-foreground">Set to {settings.log_level_env} by AVI_LOG_LEVEL in the backend environment.</p>
+              <p className="text-xs text-muted-foreground">Set to {settings.log_level_env} by VARIANT_INTERPRETER_LOG_LEVEL in the backend environment.</p>
             )}
           </section>
 

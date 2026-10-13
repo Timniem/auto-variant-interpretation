@@ -82,6 +82,17 @@ _VCF_LIKE_RE = re.compile(
 )
 
 
+# A protein change after c./n./g. HGVS, as ClinVar and reports write it: "... c.5123C>A (p.Ala1708Glu)",
+# "c.5123C>A p.(Ala1708Glu)", "c.5123C>A [p.A1708E]". It is dropped: the protein change is derived from the DNA change.
+_PROTEIN_SUFFIX = re.compile(r"(?<=\S)\s*[(\[]?\s*p\.\(?[^\s()\[\]]*\)?\s*[)\]]?\s*$", re.IGNORECASE)
+
+
+def _without_protein(raw: str) -> str:
+    if not re.search(r":[cngm]\.", raw, re.IGNORECASE):
+        return raw
+    return _PROTEIN_SUFFIX.sub("", raw)
+
+
 def parse(text: str) -> ParsedInput:
     raw = text.strip()
     if not raw:
@@ -96,7 +107,7 @@ def parse(text: str) -> ParsedInput:
             items, warnings = _split_alts(fields[0], int(fields[1]), fields[3], fields[4])
             return ParsedInput("vcf_line", items, warnings)
 
-    compact = raw.replace(" ", "")
+    compact = _without_protein(raw).replace(" ", "")
     hgvs = _HGVS_RE.match(compact)
     if hgvs:
         if hgvs.group("type").lower() in "gm":

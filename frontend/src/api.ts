@@ -15,7 +15,27 @@ export type NormalizedVariant = {
   warnings: string[]
   variant_id: string
   build_variant_id: string
+  // CNVs and other SVs only (backend normalization/sv.py): pos..end are the affected bases; outer/inner bound
+  // uncertain breakpoints. A breakend (BND) joins chrom:pos to mate_chrom:mate_pos.
+  kind?: 'cnv' | 'sv' | 'tr'
+  end?: number
+  sv_type?: 'DEL' | 'DUP' | 'INV' | 'INS' | 'BND' | 'CPX' | 'TR'
+  mate_chrom?: string | null
+  mate_pos?: number | null
+  svlen?: number | null
+  subtype?: string | null
+  copy_number?: number | null
+  outer_start?: number | null
+  inner_start?: number | null
+  inner_end?: number | null
+  outer_end?: number | null
+  precise?: boolean
+  motif?: string | null  // tandem repeats: unit(s), copies in this allele, copies in the reference
+  repeat_count?: number | null
+  ref_count?: number | null
 }
+
+export type LiteratureQuery = { query: string; count: number; translation?: string | null; link?: string | null; source?: string; note?: string | null }
 
 export type Direction = 'pathogenic' | 'benign' | 'neutral'
 
@@ -105,6 +125,7 @@ export type LiteratureOpinion = {
 export type AcmgCriterion = {
   code: string
   strength?: string | null
+  points?: number | null  // CNVs and SVs only: the criterion's ACMG/ClinGen CNV points (services/cnv_rules.py)
   rationale: string
   source?: string  // the tools or papers it comes from
   ref?: string  // the guideline it follows
@@ -122,7 +143,19 @@ export const RULE_SETS: [RuleSet, string][] = [
   ['acmg2015', 'ACMG/AMP 2015 (Richards)'],
 ]
 
-export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet; points?: number; table5?: string; clinvar?: ClinVarCall | null; lovd?: LovdCall[] }
+// Tandem repeats (backend services/tr_rules.py): the disease locus' ranges (gnomAD STR, else STRchive) and how common
+// the length is (gnomAD STR at disease loci, TRExplorer elsewhere).
+export type RepeatPopulation = {
+  cohort: string; description: string; alleles: number; at_least?: number; fraction?: number
+  mode?: number | null; median?: number | null; p99?: number | null; max?: number | null
+}
+export type RepeatSummary = {
+  gene?: string | null; disease?: string | null; locus_id?: string | null; inheritance?: string[] | null; count: number; motif: string
+  motif_class: 'pathogenic' | 'benign' | 'unknown' | 'reference' | 'other'
+  ranges: Record<'benign' | 'intermediate' | 'pathogenic', [number | null, number | null] | null>
+  range_source?: string | null; population?: RepeatPopulation[]; ref_copies?: number | null
+}
+export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; classified_by?: 'rules' | 'clinvar_expert'; rules_classification?: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet | 'cnv' | 'sv' | 'tr'; points?: number | null; repeat?: RepeatSummary | null; table5?: string; clinvar?: ClinVarCall | null; lovd?: LovdCall[] }
 
 // ClinVar's own classification of this variant: shown beside ours, not counted (ClinGen retired PP5/BP6).
 export type ClinVarCall = {
@@ -144,17 +177,22 @@ export type LovdCall = {
   classifications: LovdClassCount[]; classifications_read: boolean
 }
 
+export type OmimPhenotype = { name: string; mim: string | null; key: number | null; kind: string; inheritance: string }
+export type OmimStatus = { morbid: boolean; in_omim: boolean | null; gene_mim: string | null; count: number; source: string; molecular_basis_known: boolean | null; phenotypes: OmimPhenotype[] }
+
 export type VariantResult = {
   variant: NormalizedVariant
   annotations: {
     gene?: string; hgvsc?: string; hgvsp?: string; rsids?: string[]
     transcript?: string; mane_select?: string; transcript_basis?: string; protein_id?: string
+    omim?: OmimStatus; omim_morbid_genes?: string[]
   }
   evidence: Evidence[]
   scores: Score[]
   evidence_summary: string[]
   literature: LiteratureOpinion[]
   literature_summary?: string | null
+  literature_queries?: LiteratureQuery[]
   acmg: AcmgAssessment | null
   acmg_by_framework?: Partial<Record<RuleSet, AcmgAssessment>>
   report: string | null
@@ -196,6 +234,9 @@ export type Skill = {
   optional_secrets: string[]
   missing_secrets: string[]
   missing_packages: string[]
+  data_files: string[]
+  missing_files: string[]
+  optional: boolean
   available: boolean
   prefetchable: boolean
   toolbox: boolean
@@ -218,6 +259,9 @@ export type Settings = {
   max_vcf_variants_for_agents: number
   log_level: LogLevel
   log_level_env: string | null
+  contact_email: string
+  http_cache_hours: number
+  llm_status: Record<string, string | null>  // why a profile cannot be used, null when it can
 }
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'OFF'
@@ -227,6 +271,8 @@ export type SettingsUpdate = {
   secrets?: Record<string, string>
   max_vcf_variants_for_agents?: number
   log_level?: LogLevel
+  contact_email?: string
+  http_cache_hours?: number
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {

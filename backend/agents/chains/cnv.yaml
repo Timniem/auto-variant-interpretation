@@ -1,0 +1,15 @@
+# The chain for CNVs (large deletions and duplications). Jobs pick it on their own for
+# every variant that normalizes to a CNV (normalization/sv.py), whatever chain was chosen
+# for the job's small variants.
+#
+#   prefetch: genes in the region (Ensembl), ClinGen dosage curations, gnomAD constraint
+#             of the genes inside, population events from gnomAD-SV, CoLoRSdb (long reads), the DGV Gold
+#             Standard and DECIPHER (local files in DATA: the CoLoRSdb SV VCF, DGV.GS.hg38.gff3,
+#             population_cnv_grch38.txt), ClinVar copy-number records.
+#             services/cnv_rules.py turns them into ACMG/ClinGen CNV points (Riggs 2020).
+#   agents:   none yet; published cases (section 4) and inheritance (section 5) come later.
+name: cnv
+description: CNVs (large deletions and duplications), scored with the ACMG/ClinGen CNV points system.
+prefetch: [cnv_genes, clingen_cnv, cnv_constraint, gnomad_sv, colorsdb, dgv_gs, decipher_cnv, clinvar_cnv]
+agents: []
+listed: false

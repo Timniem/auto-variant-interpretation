@@ -114,7 +114,6 @@ class ClinVar(Skill):
         "uncertain), the review status and the conditions. Also lists other ClinVar variants at the "
         "same position, which can support ACMG PS1/PM5 for missense changes."
     )
-    optional_secrets = ["NCBI_API_KEY", "NCBI_EMAIL"]
     prefetchable = True
 
     async def data_version(self, ctx: CaseContext, http: httpx.AsyncClient) -> Optional[str]:
@@ -162,10 +161,14 @@ class ClinVar(Skill):
                     parsed.append(_minimal(int(parts[1]), parts[2], parts[3]))
             if target in parsed or (names and _hgvs_c(doc.get("title") or "") in names):
                 exact.append(record)
-            elif any(p[0] in span for p in parsed):
-                nearby.append(record)
-            elif missense and _protein(record["title"]) and _protein(record["title"])[1] == missense[1]:
+                continue
+            # Same residue (PS1/PM5) is judged on the protein change, also for another base at this very position:
+            # e.g. GAT>GAA and GAT>GAG are both p.Asp>Glu, the typical PS1 case.
+            protein = _protein(record["title"]) if missense else None
+            if protein and protein[0] == missense[0] and protein[1] == missense[1]:
                 codon.append(record)
+            if any(p[0] in span for p in parsed):
+                nearby.append(record)
 
         evidence = []
         for r in exact:

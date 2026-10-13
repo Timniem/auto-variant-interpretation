@@ -185,7 +185,6 @@ class MissenseLandscape(Skill):
         "this residue: pathogenic missense at the same residue (PM5) or with the same amino-acid change (PS1), "
         "pathogenic and benign missense within 10 residues (PM1 hotspot context), and common gnomAD missense nearby."
     )
-    optional_secrets = ["NCBI_API_KEY", "NCBI_EMAIL"]
     toolbox = True
     applies_to = ["protein"]
     needs = ["ensembl_vep"]

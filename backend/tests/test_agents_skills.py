@@ -13,7 +13,7 @@ from unittest import mock
 import httpx
 from typing import Any
 
-os.environ["AVI_SETTINGS_PATH"] = os.path.join(tempfile.mkdtemp(), "settings.json")
+os.environ["VARIANT_INTERPRETER_SETTINGS_PATH"] = os.path.join(tempfile.mkdtemp(), "settings.json")
 
 from agents import chain as chain_mod  # noqa: E402
 from agents import runner as runner_mod  # noqa: E402
@@ -21,7 +21,6 @@ from agents.llm import AnthropicClient, LLMReply, OpenAIClient, ToolCall, text_t
 from normalization import NormalizedVariant  # noqa: E402
 from services.acmg_scorer import classify, classify_points  # noqa: E402
 from skills import CaseContext, registry  # noqa: E402
-from skills.pubmed_literature import default_query  # noqa: E402
 
 BRCA1 = NormalizedVariant(chrom="17", pos=43045712, ref="G", alt="A", build="GRCh38",
                           input="17-43045712-G-A", input_format="vcf", left_aligned=True)
@@ -65,7 +64,8 @@ G2P00002,FBN1,FBN1-related Marfan syndrome,monoallelic_autosomal,definitive,domi
 G2P00003,TESTG,TESTG-related disorder,monoallelic_autosomal,strong,loss of function,DD
 """
 
-PUBMED_SEARCH = {"esearchresult": {"idlist": ["111"], "count": "1"}}
+LITVAR_HITS = [{"_id": "litvar@rs80357000##", "rsid": "rs80357000", "gene": ["BRCA1"], "pmids_count": 3}]
+PUBMED_SEARCH = {"esearchresult": {"idlist": ["111"], "count": "1", "querytranslation": "BRCA1[tiab] AND \"c.5000C>T\"[All Fields]"}}
 PUBMED_XML = """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>111</PMID><Article>
 <Journal><ISOAbbreviation>Hum Mutat</ISOAbbreviation><JournalIssue><PubDate><Year>2020</Year></PubDate></JournalIssue></Journal>
 <ArticleTitle>Functional analysis of BRCA1 p.Thr1667Ile</ArticleTitle>
@@ -317,6 +317,10 @@ def fake_http(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=CLINVAR_SUMMARY)
     if "esearch" in url and "db=pubmed" in url:
         return httpx.Response(200, json=PUBMED_SEARCH)
+    if "litvar2-api/variant/autocomplete" in url:
+        return httpx.Response(200, json=LITVAR_HITS)
+    if "litvar2-api/variant/get/litvar%40rs80357000%23%23/publications" in url:
+        return httpx.Response(200, json={"pmids": [222, 111, 333]})
     if "efetch" in url:
         return httpx.Response(200, text=PUBMED_XML)
     return httpx.Response(404)
@@ -404,14 +408,48 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(result.evidence[0].scores[0].display, "Pathogenic (★★)")
         self.assertEqual(result.evidence[1].data["match"], "position")
 
-    def test_pubmed_query_and_parse(self):
+    def test_clinvar_same_protein_change_at_the_same_position_is_ps1_material(self):
+        # Another base at this very position with the same protein change (the usual PS1 case, e.g. GAT>GAA and
+        # GAT>GAG) used to land only in "same position" and never reached PS1.
+        same_aa = {"accession": "VCV000066666", "title": "NM_007294.4(BRCA1):c.5000C>G (p.Thr1667Ile)",
+                   "germline_classification": {"description": "Pathogenic", "review_status": "reviewed by expert panel"},
+                   "variation_set": [{"canonical_spdi": "NC_000017.11:43045711:G:C"}]}
+        ctx = CaseContext(variant=BRCA1, annotations={"consequence": ["missense_variant"], "amino_acids": "T/I", "protein_start": 1667})
+        with patched_http(), mock.patch.dict(CLINVAR_SUMMARY["result"], {"66666": same_aa}):
+            result = run(registry.run("clinvar", ctx))
+        residue = next(e for e in result.evidence if e.data.get("match") == "residue")
+        self.assertEqual([r["accession"] for r in residue.data["same_change_plp"]], ["VCV000066666"])
+
+    def test_literature_from_litvar(self):
         self.ctx.annotations.update({"gene": "BRCA1", "hgvsp": "ENSP1:p.Thr1667Ile", "rsids": ["rs80357000"]})
-        self.assertIn('BRCA1[tiab] AND ("p.Thr1667Ile"', default_query(self.ctx))
         with patched_http():
             result = run(registry.run("pubmed_literature", self.ctx, {"max_results": 3}))
         self.assertTrue(result.ok, result.error)
         self.assertEqual(result.evidence[1].data["pmid"], "111")
         self.assertIn("homologous recombination", result.evidence[1].summary)
+        search = result.evidence[0].data["searches"][0]
+        self.assertEqual((search["source"], search["query"], search["count"]), ("LitVar2", "litvar@rs80357000##", 3))
+        self.assertIn("333%5Bpmid%5D+OR+222%5Bpmid%5D", search["link"])  # newest first
+
+    def test_variant_unknown_to_litvar(self):
+        from skills import pubmed_literature as pl
+        self.ctx.annotations.update({"gene": "BRCA1", "hgvsc": "ENST1:c.1495+506T>C", "rsids": []})
+        self.ctx.annotations.pop("hgvsp", None)
+        asked = []
+
+        def handler(request):
+            asked.append(request.url.params.get("query"))
+            return httpx.Response(200, json=[])
+
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                return await pl.PubmedLiterature().run(self.ctx, http)
+
+        result = run(go())
+        self.assertEqual(asked, ["BRCA1 c.1495+506T>C"])
+        self.assertEqual(len(result.evidence), 1)  # no PubMed fallback with gene-only hits
+        self.assertIn("LitVar2 does not know this variant", result.evidence[0].summary)
+        self.assertIsNone(result.evidence[0].data["searches"][0]["link"])
 
     def test_bad_arguments_and_network_errors_do_not_raise(self):
         result = run(registry.run("gnomad", self.ctx, {"bogus": 1}))
@@ -475,7 +513,7 @@ class ChainTests(unittest.TestCase):
         self.assertIn("agent_retry", types)
         # Missense: the PVS1 helper does not fit, so it is not prefetched.
         self.assertEqual([d["skill"] for t, d in events if t == "tool_call"],
-                         ["ensembl_vep", "gnomad", "clinvar", "lovd", "gene_context", "mavedb_functional", "pubmed_literature"])
+                         ["ensembl_vep", "gnomad", "clinvar", "lovd", "gene_context", "omim", "mavedb_functional", "pubmed_literature"])
         # The model only sees the annotation and the papers, and gets no tools.
         prompt = scripted.calls[0]["messages"][0]["content"]
         self.assertIn("[pubmed_literature]", prompt)
@@ -493,6 +531,9 @@ class ChainTests(unittest.TestCase):
         self.assertIn("llm_unavailable", events)
         self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")
         self.assertIsNone(result["literature_summary"])
+        q = result["literature_queries"][0]  # the LitVar2 lookup is shown, with a link to its papers on PubMed
+        self.assertEqual((q["source"], q["count"]), ("LitVar2", 3))
+        self.assertTrue(q["link"].startswith("https://pubmed.ncbi.nlm.nih.gov/?term=333%5Bpmid%5D"))
         self.assertTrue(result["literature"])  # papers are listed without a model
         self.assertIsNone(result["literature"][0]["stance"])
 
@@ -591,6 +632,7 @@ class JobsApiTests(unittest.TestCase):
         import main
 
         def normalize(line, build=None, **kw):
+            assert kw.get("trust_vcf") is True
             pos = int(line.split("\t")[1])
             return [BRCA1.model_copy(update={"pos": pos})]
 
@@ -603,23 +645,25 @@ class JobsApiTests(unittest.TestCase):
         rows[5] = rows[4]  # a repeated variant
         rows[10] = "17\t1010\n"  # an unreadable record
         vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\n" + "".join(rows)
-        with mock.patch.object(jobs, "normalize", normalize), mock.patch.object(jobs, "run_chain", fake_chain), \
-                TestClient(main.app) as client:
-            job_id = client.post("/jobs/vcf", files={"file": ("cohort.vcf", vcf)}, data={"build": "GRCh38"}).json()["job_id"]
-            for _ in range(200):
-                job = client.get(f"/jobs/{job_id}").json()
-                if job["status"] != "running":
-                    break
-                time.sleep(0.05)
-        self.assertEqual(job["status"], "done")
-        notices = [e["message"] for e in job["events"] if e["type"] == "notice"]
-        self.assertIn("105 variants; only the first 100", notices[0])
-        self.assertIn("1 record could not be read", notices[1])
-        self.assertIn("1 repeated variant interpreted once", notices[2])
-        started = [e for e in job["events"] if e["type"] == "variant_started"]
-        self.assertEqual(len(started), 100)  # skipped records do not count towards the 100
-        self.assertEqual(len(job["results"]), 99)  # the 100th failed and is reported
-        self.assertEqual([e["error"] for e in job["events"] if e["type"] == "variant_error"], ["RuntimeError: boom"])
+        for build in ("GRCh38", "GRCh37"):  # GRCh37 records are normalized several at a time; the bookkeeping is the same
+            with self.subTest(build=build):
+                with mock.patch.object(jobs, "normalize", normalize), mock.patch.object(jobs, "run_chain", fake_chain), \
+                        TestClient(main.app) as client:
+                    job_id = client.post("/jobs/vcf", files={"file": ("cohort.vcf", vcf)}, data={"build": build}).json()["job_id"]
+                    for _ in range(200):
+                        job = client.get(f"/jobs/{job_id}").json()
+                        if job["status"] != "running":
+                            break
+                        time.sleep(0.05)
+                self.assertEqual(job["status"], "done")
+                notices = [e["message"] for e in job["events"] if e["type"] == "notice"]
+                self.assertIn("105 variants; only the first 100", notices[0])
+                self.assertIn("1 record could not be read", notices[1])
+                self.assertIn("1 repeated variant interpreted once", notices[2])
+                started = [e for e in job["events"] if e["type"] == "variant_started"]
+                self.assertEqual(len(started), 100)  # skipped records do not count towards the 100
+                self.assertEqual(len(job["results"]), 99)  # the 100th failed and is reported
+                self.assertEqual([e["error"] for e in job["events"] if e["type"] == "variant_error"], ["RuntimeError: boom"])
 
     def test_failed_tools_can_be_rerun(self):
         from fastapi.testclient import TestClient

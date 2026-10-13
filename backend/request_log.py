@@ -2,9 +2,9 @@
 
 One line per call: service, method, URL, status, time taken, retries and the
 error, if any. Lines go to the terminal and to backend/logs/requests.log
-(rotated at 5 MB, three old files kept; AVI_LOG_DIR moves it).
+(rotated at 5 MB, three old files kept; VARIANT_INTERPRETER_LOG_DIR moves it).
 
-The level comes from AVI_LOG_LEVEL or the "Request log" setting:
+The level comes from VARIANT_INTERPRETER_LOG_LEVEL or the "Request log" setting:
   DEBUG    every call, plus one line per retried attempt
   INFO     every call (the default)
   WARNING  only calls that failed or needed a retry
@@ -26,14 +26,15 @@ from pathlib import Path
 from typing import Any, Iterator, List, Optional
 
 import httpx
+from appenv import env
 
 LEVELS = ("DEBUG", "INFO", "WARNING", "OFF")
 DEFAULT_LEVEL = "INFO"
-LOG_DIR = Path(os.environ.get("AVI_LOG_DIR", Path(__file__).resolve().parent / "logs"))
+LOG_DIR = Path(env("LOG_DIR", Path(__file__).resolve().parent / "logs"))
 MAX_BYTES = 5 * 1024 * 1024
 BACKUPS = 3
 
-logger = logging.getLogger("avi.requests")
+logger = logging.getLogger("variant_interpreter.requests")
 logger.propagate = False
 
 _SECRET_PARAM = re.compile(r"(key|token|secret|password|passwd|auth|signature)", re.I)
@@ -72,9 +73,9 @@ def redact(url: str) -> str:
 
 
 def level_name() -> str:
-    env = os.environ.get("AVI_LOG_LEVEL", "").upper()
-    if env in LEVELS:
-        return env
+    from_env = env("LOG_LEVEL", "").upper()
+    if from_env in LEVELS:
+        return from_env
     try:
         import settings
 
@@ -173,14 +174,14 @@ def sdk_http_client(sdk: Any) -> Any:
 
     async def on_request(request: Any) -> None:
         try:
-            request.extensions["avi_start"] = time.monotonic()
+            request.extensions["vi_start"] = time.monotonic()
         except Exception:
             pass
 
     async def on_response(response: Any) -> None:
         try:
             request = response.request
-            start = request.extensions.get("avi_start")
+            start = request.extensions.get("vi_start")
             ms = (time.monotonic() - start) * 1000 if start else 0.0
             log_call(request.method, str(request.url), response.status_code, ms)
         except Exception:

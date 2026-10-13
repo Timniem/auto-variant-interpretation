@@ -23,6 +23,7 @@ def normalize(
     allow_remote: bool = True,
     target_build: Optional[str] = None,
     source_reference: Optional[ReferenceProvider] = None,
+    trust_vcf: bool = False,
 ) -> List[NormalizedVariant]:
     """Normalize one variant description onto the target build (GRCh38).
 
@@ -39,6 +40,10 @@ def normalize(
     source_reference: reference bases for the input build when it differs.
     allow_remote: permit Ensembl/VariantValidator calls (rsIDs, c./n. HGVS,
         liftover, and the default references).
+    trust_vcf: for VCF records, which variant callers already write anchored and
+        left-aligned, skip the reference lookups on the target build: alleles are
+        only split and trimmed. A record on another build still has its REF
+        checked there before liftover. This makes a GRCh38 VCF need no requests.
     """
     target = canonical_build(target_build or (reference.build if reference else None))
     if reference is not None and reference.build != target:
@@ -55,6 +60,7 @@ def normalize(
 
     parsed = parse(text)
     warnings = list(parsed.warnings)
+    trusted = trust_vcf and parsed.format == "vcf_line"  # a typed chrom-pos-ref-alt is still checked
 
     # Remote resolvers place rsIDs and transcript HGVS straight onto the target build.
     raw: List[Tuple[VcfLike, str]] = []
@@ -92,7 +98,13 @@ def normalize(
             lifted = [v]
         for lv in lifted:
             lv_warnings = list(item_warnings)
-            pos, ref, alt, ref_ok, aligned = normalize_alleles(lv.chrom, lv.pos, lv.ref, lv.alt, reference_for(target), lv_warnings)
+            if trusted and lv.ref and lv.alt:
+                pos, ref, alt = _trim(lv.pos, lv.ref.upper(), lv.alt.upper())
+                ref_ok, aligned = None, False
+                if ref == alt or set(ref + alt) - set("ACGTN"):
+                    raise NormalizationError(f"{ref}>{alt} is not a variant with plain A, C, G, T, N alleles.")
+            else:
+                pos, ref, alt, ref_ok, aligned = normalize_alleles(lv.chrom, lv.pos, lv.ref, lv.alt, reference_for(target), lv_warnings)
             key = (lv.chrom, pos, ref, alt)
             if key in seen:
                 continue

@@ -1,5 +1,6 @@
 """Loads chain definitions (agents/chains/*.yaml) and runs a chain for one variant."""
 
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -10,6 +11,10 @@ import settings
 from request_log import describe_error
 from services.acmg_rules import FRAMEWORKS, RULES, apply_rules
 from services.acmg_scorer import classify
+from services.cnv_rules import score_cnv
+from services.sv_rules import score_sv
+from services.tr_rules import score_tr
+from normalization.sv import is_cnv, is_sv, is_tr
 from skills import CaseContext, SkillResult
 from skills import registry
 
@@ -24,10 +29,12 @@ class ChainSpec(BaseModel):
     description: str = ""
     prefetch: List[str] = Field(default_factory=list)
     agents: List[AgentSpec] = Field(default_factory=list)
+    listed: bool = True  # False: picked automatically (the CNV chain), not offered as a choice
 
 
 def list_chains() -> List[Dict[str, str]]:
-    return [{"name": c.name, "description": c.description} for c in (load_chain(p.stem) for p in sorted(CHAINS_DIR.glob("*.yaml")))]
+    chains = (load_chain(p.stem) for p in sorted(CHAINS_DIR.glob("*.yaml")))
+    return [{"name": c.name, "description": c.description} for c in chains if c.listed]
 
 
 def load_chain(name: str) -> ChainSpec:
@@ -47,6 +54,24 @@ def llm_problems(chain: ChainSpec) -> Dict[str, str]:
         if problem:
             problems[agent.llm] = problem
     return problems
+
+
+def _literature_queries(results: List[Any]) -> List[Dict[str, Any]]:
+    """The literature searches run for this variant: source, query, papers found and a link to see them."""
+    out, seen = [], set()
+    for r in results:
+        if r.skill != "pubmed_literature" or not r.ok:
+            continue
+        for e in r.evidence:
+            data = e.data or {}
+            searches = data.get("searches") or ([data] if data.get("query") and "count" in data else [])
+            for s in searches:
+                if s.get("query") and s["query"] not in seen:
+                    seen.add(s["query"])
+                    link = s.get("link", "https://pubmed.ncbi.nlm.nih.gov/?" + urllib.parse.urlencode({"term": s["query"]}))
+                    out.append({"source": s.get("source", "PubMed"), "query": s["query"], "count": s.get("count", 0),
+                                "translation": s.get("translation"), "link": link, "note": s.get("note")})
+    return out
 
 
 def _literature(review: Optional[Dict[str, Any]], case: CaseState) -> List[Dict[str, Any]]:
@@ -74,6 +99,15 @@ def _literature(review: Optional[Dict[str, Any]], case: CaseState) -> List[Dict[
 def score(ctx: CaseContext, results: List[SkillResult], literature: List[Dict[str, Any]]) -> tuple:
     """(assessment under the default rule set, assessments under every rule set). Every rule set is scored,
     so the sidebar can switch between them without re-running the job."""
+    if is_cnv(ctx.variant):  # CNVs have their own points system (Riggs 2020), with no alternative rule sets
+        cnv = score_cnv(ctx, results)
+        return cnv, {"cnv": cnv}
+    if is_tr(ctx.variant):  # tandem repeats: repeat count against the disease locus' ranges (services/tr_rules.py)
+        tr = score_tr(ctx, results)
+        return tr, {"tr": tr}
+    if is_sv(ctx.variant):  # other SVs: by their breakpoints (services/sv_rules.py)
+        sv = score_sv(ctx, results)
+        return sv, {"sv": sv}
     by_framework = {fw: apply_rules(ctx, results, literature, fw) for fw in FRAMEWORKS}
     benign_papers = [p["pmid"] for p in literature if p["stance"] == "benign"]
     for scored in by_framework.values():
@@ -162,6 +196,7 @@ async def run_chain(chain: ChainSpec, ctx: CaseContext, emit: Emit,
         "evidence_summary": review["summary"] if review and isinstance(review.get("summary"), list) else [],
         "literature_summary": review["summary"] if review and isinstance(review.get("summary"), str) else None,
         "literature": literature,
+        "literature_queries": _literature_queries(case.results),
         "acmg": acmg,
         "acmg_by_framework": by_framework,
         "report": report,

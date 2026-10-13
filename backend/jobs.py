@@ -16,7 +16,9 @@ from pydantic import BaseModel, Field
 import history
 from request_log import describe_error
 from agents.chain import load_chain, rescore, run_chain
-from normalization import EnsemblReference, NormalizationError, NormalizedVariant, normalize
+from normalization import EnsemblReference, NormalizationError, NormalizedVariant
+from normalization.sv import structural_chain
+from normalization.sv import normalize_any as normalize  # SV notations become SVs (CNVs and others), the rest small variants
 from services import report
 from skills import CaseContext, SkillResult, registry
 
@@ -25,6 +27,7 @@ router = APIRouter(tags=["jobs"])
 MAX_JOBS = 200
 MAX_VCF_BYTES = 50 * 1024 * 1024
 MAX_VCF_VARIANTS = 100  # the app is for interpreting a handful of variants in depth, not bulk prediction
+LIFTOVER_CONCURRENCY = 6  # GRCh37 records normalized and lifted over at once (Ensembl allows 15 requests/s)
 VCF_CONCURRENCY = 3  # variants scored at the same time (the public APIs rate-limit)
 
 
@@ -137,7 +140,7 @@ def _keep(job: Job, variant_id: str, result: SkillResult) -> None:
 
 async def _interpret(job: Job, variants: List[NormalizedVariant], hpo_terms: List[str]) -> None:
     """Score each variant; a VCF's variants a few at a time. One variant failing does not stop the others."""
-    chain = load_chain(job.chain)
+    chain = load_chain(job.chain)  # structural variants always use their own chain (normalization/sv.py CHAINS)
     limit = asyncio.Semaphore(VCF_CONCURRENCY if len(variants) > 1 else 1)
 
     async def one(i: int, variant: NormalizedVariant) -> None:
@@ -154,7 +157,7 @@ async def _interpret(job: Job, variants: List[NormalizedVariant], hpo_terms: Lis
                 _keep(job, _vid, skill_result)
 
             try:
-                result = await run_chain(chain, ctx, emit, keep)
+                result = await run_chain(load_chain(structural_chain(variant)) if structural_chain(variant) else chain, ctx, emit, keep)
             except Exception as exc:
                 if len(variants) == 1:
                     raise
@@ -186,6 +189,12 @@ async def _run_single(job: Job, text: str, build: Optional[str], hpo_terms: List
 _BUILD_HINTS = [(re.compile(r"grch37|hg19|b37|hs37", re.I), "GRCh37"), (re.compile(r"grch38|hg38|hs38", re.I), "GRCh38")]
 
 
+def _sv_record(fields: List[str]) -> bool:
+    # TRID: a TRGT tandem repeat, written as sequence alleles but read like an SV (normalization/sv.py)
+    return fields[4].startswith("<") or "[" in fields[4] or "]" in fields[4] or (
+        len(fields) > 7 and ("SVTYPE=" in fields[7] or "TRID=" in fields[7]))
+
+
 def vcf_build(header_lines: List[str]) -> Optional[str]:
     for line in header_lines:
         if line.startswith(("##reference", "##assembly", "##contig")):
@@ -211,29 +220,51 @@ async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[s
         variants: List[NormalizedVariant] = []
         seen: set = set()
         unreadable = duplicates = used_records = 0
-        for i, record in enumerate(records):
-            if len(variants) >= limit:
-                break
-            used_records = i + 1
+
+        def prepare(record: str) -> Optional[str]:
             fields = record.split("\t")
             if len(fields) < 5:
-                unreadable += 1
-                await job.emit("normalization_error", {"line": i + 1, "input": record[:200], "error": "fewer than 5 columns"})
-                continue
-            line = "\t".join(fields[:5])
+                return None
+            # SV records need INFO (END, SVTYPE, CIPOS, CHR2) and the first sample's CN; small variants only the first 5 columns.
+            return "\t".join(fields[:10] if _sv_record(fields) else fields[:5])
+
+        async def normalize_line(line: str) -> Any:
+            # GRCh38 records are taken as the caller wrote them (no requests); other builds are checked and lifted over.
             try:
-                normalized = await asyncio.to_thread(normalize, line, build=build, reference=reference, source_reference=source_reference)
+                return await asyncio.to_thread(normalize, line, build=build, reference=reference, source_reference=source_reference,
+                                               trust_vcf=True)
             except NormalizationError as exc:
-                unreadable += 1
-                await job.emit("normalization_error", {"line": i + 1, "input": line, "error": str(exc)})
-                continue
-            new = [v for v in normalized if v.variant_id not in seen][:limit - len(variants)]
-            duplicates += len(normalized) - len([v for v in normalized if v.variant_id not in seen])
-            seen.update(v.variant_id for v in new)
-            variants.extend(new)
-            if new:
-                await job.emit("normalized", {"input": line, "line": i + 1, "variants": [_variant_event(v) for v in new],
-                                              "progress": (i + 1) / len(records)})
+                return exc
+
+        i = 0
+        while i < len(records) and len(variants) < limit:
+            # Liftover takes a request or two per record, so a window of records is normalized at once.
+            window = records[i:i + (1 if build == "GRCh38" else LIFTOVER_CONCURRENCY)]
+            lines = [prepare(r) for r in window]
+            outcomes = await asyncio.gather(*(normalize_line(l) for l in lines if l is not None))
+            outcome_iter = iter(outcomes)
+            for j, (record, line) in enumerate(zip(window, lines)):
+                n = i + j
+                if len(variants) >= limit:
+                    break
+                used_records = n + 1
+                if line is None:
+                    unreadable += 1
+                    await job.emit("normalization_error", {"line": n + 1, "input": record[:200], "error": "fewer than 5 columns"})
+                    continue
+                normalized = next(outcome_iter)
+                if isinstance(normalized, NormalizationError):
+                    unreadable += 1
+                    await job.emit("normalization_error", {"line": n + 1, "input": line, "error": str(normalized)})
+                    continue
+                new = [v for v in normalized if v.variant_id not in seen][:limit - len(variants)]
+                duplicates += len(normalized) - len([v for v in normalized if v.variant_id not in seen])
+                seen.update(v.variant_id for v in new)
+                variants.extend(new)
+                if new:
+                    await job.emit("normalized", {"input": line, "line": n + 1, "variants": [_variant_event(v) for v in new],
+                                                  "progress": (n + 1) / len(records)})
+            i += len(window)
 
         notes = []
         if used_records < len(records):
@@ -332,7 +363,7 @@ async def rerun_failed(job_id: str, variant_id: str, req: RerunRequest) -> Dict[
         raise HTTPException(404, f"variant {variant_id} has no result in this job")
     if not stored:
         raise HTTPException(409, "this job was saved before reruns were possible; run the variant again")
-    order = load_chain(job.chain).prefetch
+    order = load_chain(structural_chain(ctx.variant) or job.chain).prefetch
     failed = {name for name, r in stored.items() if not r.get("ok")}
     wanted = (set(req.skills) & failed) if req.skills else set(failed)
     if not wanted:

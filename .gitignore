@@ -1,3 +1,8 @@
 frontend/node_modules
 .local
 backend/.local
+backend/skills/__pycache__
+backend/services/__pycache__
+backend/normalization/__pycache__
+backend/agents/__pycache__
+backend/__pycache__

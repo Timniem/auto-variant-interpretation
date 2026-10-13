@@ -7,9 +7,12 @@ import { shortSeq } from './utils'
 import { CollapseGroup, CollapsibleSection } from './Collapsible'
 import { Dots } from './Dots'
 import { InfoTip, Term } from './Explain'
+import { CnvSummary, fmtPoints } from './Cnv'
+import { RepeatSummaryCard } from './Repeat'
+import { GenomeLinks } from './GenomeLinks'
 import { explain } from './glossary'
 import { reportUrl } from './api'
-import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, NormalizedVariant, Score, VariantResult } from './api'
+import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, LiteratureQuery, NormalizedVariant, Score, VariantResult } from './api'
 
 const CLASS_STYLE: Record<string, string> = {
   Pathogenic: 'bg-red-600 text-white',
@@ -43,9 +46,42 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 // A variant id or input with long alleles shortened (GGT...ATT); a toggle shows every nucleotide.
 // Copying the shortened text copies the full one.
+// A pasted VCF record: CHROM POS ID REF ALT and the rest (QUAL, FILTER, INFO, samples), which can run to pages
+// of annotations (e.g. CSQ). Null when `text` is not one.
+function vcfShort(text: string): string | null {
+  const fields = text.trim().split(/\s+/)
+  return fields.length > 5 && /^\d+$/.test(fields[1]) ? `${fields.slice(0, 5).map((f) => shortSeq(f)).join(' ')} …` : null
+}
+
+// Shortened for display: a pasted VCF record to its first five fields, long alleles to GGT...ATT.
+export function clip(text: string): string {
+  return vcfShort(text) ?? shortSeq(text)
+}
+
+// A message, note or step that can run past the card (a VCF line in an error, a long list): VCF lines and
+// sequences shortened, then cut at `max` characters, with a toggle for the whole text. Long words always wrap.
+export function LongText({ text, max = 220, className = '' }: { text: string; max?: number; className?: string }) {
+  const [open, setOpen] = useState(false)
+  let short = text.split(/(\s+)/).map((w) => (/\s/.test(w) ? w : clip(w))).join('')
+  const vcf = vcfShort(text)
+  if (vcf) short = vcf
+  if (short.length > max) short = `${short.slice(0, max).trimEnd()} …`
+  if (short === text) return <span className={`[overflow-wrap:anywhere] ${className}`}>{text}</span>
+  return (
+    <span className={`[overflow-wrap:anywhere] ${className}`} title={open ? undefined : text.slice(0, 2000)}>
+      {open ? text : short}{' '}
+      <button type="button" onClick={(e) => { e.preventDefault(); setOpen(!open) }} aria-expanded={open}
+        className="whitespace-nowrap text-xs font-normal text-muted-foreground underline underline-offset-2 hover:text-foreground">
+        {open ? 'Show less' : 'Show more'}
+      </button>
+    </span>
+  )
+}
+
 function SeqText({ text, className = '' }: { text: string; className?: string }) {
   const [open, setOpen] = useState(false)
-  const short = shortSeq(text)
+  const vcf = vcfShort(text)
+  const short = vcf ?? shortSeq(text)
   if (short === text) return <span className={className}>{text}</span>
   return (
     <>
@@ -66,7 +102,7 @@ function SeqText({ text, className = '' }: { text: string; className?: string })
         aria-expanded={open}
         className="whitespace-nowrap font-sans text-xs font-normal text-muted-foreground underline underline-offset-2 hover:text-foreground"
       >
-        {open ? 'Show less' : text.startsWith('p.') ? 'Show all amino acids' : 'Show all nucleotides'}
+        {open ? 'Show less' : vcf ? 'Show the whole VCF line' : text.startsWith('p.') ? 'Show all amino acids' : 'Show all nucleotides'}
       </button>
     </>
   )
@@ -91,15 +127,18 @@ function VariantHeader({ v, gene, hgvsc, hgvsp, ann }: {
       {ann?.transcript && hgvsc && <TranscriptLine ann={ann} />}
       <div className="text-xs text-muted-foreground">
         from <SeqText text={v.input} className="font-mono" />
-        {v.lifted_from && <> · lifted from {v.lifted_from}</>}
-        {!v.left_aligned && <> · not left-aligned (no reference available)</>}
+        {v.lifted_from && <> · lifted from <SeqText text={v.lifted_from} /></>}
+        {v.kind === 'cnv' || v.kind === 'sv' || v.kind === 'tr'
+          ? !v.precise && <> · breakpoints uncertain{cnvRange(v.outer_start, v.inner_start, v.pos)}{cnvRange(v.inner_end, v.outer_end, v.end)}</>
+          : !v.left_aligned && <> · not left-aligned (no reference available)</>}
       </div>
+      <GenomeLinks v={v} omim={ann?.omim} gene={gene} />
       {v.ref_matches_genome === false && (
         <Dismissible className="text-xs text-destructive">REF does not match the reference genome; check the build.</Dismissible>
       )}
       {v.warnings.map((w) => (
         <Dismissible key={w} className="text-xs text-muted-foreground break-words">
-          <span title={w !== shortSeq(w) ? w : undefined}>⚠ {shortSeq(w)}</span>
+          ⚠ <LongText text={w} />
         </Dismissible>
       ))}
     </div>
@@ -136,6 +175,12 @@ function ResultHeader({ r, report }: { r: VariantResult; report?: string }) {
             {r.acmg.classification}
             <InfoTip inherit text={explain(r.acmg.classification)} label={`About ${r.acmg.classification}`} />
           </span>
+          {r.acmg.classified_by === 'clinvar_expert' && (
+            <span className="text-xs text-muted-foreground"
+              title="A ClinGen expert panel (3 stars) or practice guideline (4 stars) in ClinVar has classified this variant with the full evidence, so its class is given. The criteria below are the rules' own.">
+              Expert panel · rules: {r.acmg.rules_classification}
+            </span>
+          )}
           {r.acmg.clinvar && <ClinVarLine c={r.acmg.clinvar} />}
           {r.acmg.lovd?.map((c) => <LovdLine key={c.instance} c={c} />)}
           {report && (
@@ -335,7 +380,16 @@ function pointsClass(points: number, standAlone: boolean): string {
   return 'Pathogenic'
 }
 
+// " start 117,479,925-117,480,125" for a CNV breakpoint known only within a range; empty when exact.
+function cnvRange(lo?: number | null, hi?: number | null, at?: number) {
+  if (lo == null && hi == null) return ''
+  const f = (x?: number | null) => (x == null ? '?' : x.toLocaleString('en-US'))
+  return lo === hi ? '' : `; ${at === undefined ? '' : f(at) + ' within '}${f(lo)}-${f(hi)}`
+}
+
 function EvidenceSummary({ r }: { r: VariantResult }) {
+  if (r.acmg?.framework === 'cnv' || r.acmg?.framework === 'sv') return <CnvSummary r={r} />
+  if (r.acmg?.framework === 'tr') return <RepeatSummaryCard r={r} />
   const criteria = (r.acmg?.criteria ?? []).map((c) => criterionPoints(c.code, c.strength))
   const total = criteria.reduce((sum, c) => sum + c.points, 0)
   const standAlone = criteria.some((c) => c.strength === 'stand_alone' && c.benign)
@@ -387,12 +441,12 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
         {r.acmg && !table5 && (
           <span className="text-sm">
             <span className="text-2xl font-semibold tabular-nums">{total > 0 ? `+${total}` : total}</span>
-            <span className="ml-1.5 text-muted-foreground">points, {(r.acmg.classification || pointsClass(total, standAlone)).toLowerCase()} range</span>
+            <span className="ml-1.5 text-muted-foreground">points, {(r.acmg.rules_classification || r.acmg.classification || pointsClass(total, standAlone)).toLowerCase()} range</span>
           </span>
         )}
         {r.acmg && table5 && (
           <span className="text-sm text-muted-foreground">
-            <span className="font-medium text-foreground">{r.acmg.classification}</span> by the ACMG 2015 combining rules
+            <span className="font-medium text-foreground">{r.acmg.rules_classification ?? r.acmg.classification}</span> by the ACMG 2015 combining rules
             <span className="ml-1.5 text-xs">({total > 0 ? `+${total}` : total} on the ClinGen points scale)</span>
           </span>
         )}
@@ -501,12 +555,37 @@ function facts(p: LiteratureOpinion): string {
   ].filter(Boolean).join(' · ')
 }
 
-function LiteratureList({ papers, summary }: { papers: LiteratureOpinion[]; summary?: string | null }) {
-  if (!papers.length) return <p className="text-sm text-muted-foreground">No papers found in PubMed for this variant.</p>
+// The literature searches behind the paper list (PubMed, LitVar2), each linking to the same papers on PubMed.
+function LiteratureQueries({ queries }: { queries: LiteratureQuery[] }) {
+  if (!queries.length) return null
+  return (
+    <div className="space-y-1 text-xs text-muted-foreground">
+      {queries.map((q) => (
+        <div key={q.query}>
+          {q.source === 'LitVar2' ? 'LitVar2 variant' : `${q.source ?? 'PubMed'} query`}:{' '}
+          {q.link
+            ? <a href={q.link} target="_blank" rel="noreferrer" className="font-mono text-foreground underline">{q.query}</a>
+            : <span className="font-mono text-foreground">{q.query}</span>}
+          {' '}({q.count} paper{q.count === 1 ? '' : 's'}){q.note ? `, ${q.note}` : ''}
+          {q.translation && q.translation !== q.query && <div className="font-mono" title="How PubMed expanded the query">searched as: {q.translation}</div>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function LiteratureList({ papers, summary, queries = [] }: { papers: LiteratureOpinion[]; summary?: string | null; queries?: LiteratureQuery[] }) {
+  if (!papers.length) return (
+    <div className="space-y-2">
+      <p className="text-sm text-muted-foreground">LitVar2 links no papers to this variant.</p>
+      <LiteratureQueries queries={queries} />
+    </div>
+  )
   const order = { pathogenic: 0, benign: 1, uncertain: 2, not_about_variant: 3 }
   const rank = (p: LiteratureOpinion) => (p.stance ? order[p.stance] : 4)
   return (
     <div className="space-y-3">
+      <LiteratureQueries queries={queries} />
       {summary
         ? <p className="text-sm">{withPmidLinks(summary)}</p>
         : <p className="text-xs text-muted-foreground">No model is configured, so the papers are listed without a summary.</p>}
@@ -538,8 +617,14 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
   return (
     <div className="space-y-2">
       <p className="text-xs text-muted-foreground">
-        Applied by fixed rules from the tool results and the facts read from the papers; the class ({r.acmg.classification})
-        follows from them with {r.acmg.framework === 'clingen'
+        Applied by fixed rules from the tool results and the facts read from the papers; the class ({r.acmg.rules_classification ?? r.acmg.classification})
+        follows from them with {r.acmg.framework === 'cnv'
+          ? `the ACMG/ClinGen CNV points (Riggs 2020; ${fmtPoints(r.acmg.points ?? 0)} points)`
+          : r.acmg.framework === 'tr'
+          ? 'the repeat count against the disease ranges (gnomAD STR, else STRchive) or, elsewhere, how common the length is (TRExplorer); ACMG criteria are not used for repeats'
+          : r.acmg.framework === 'sv'
+          ? `the ACMG/ClinGen CNV points carried over to the breakpoints (no published standard exists; ${fmtPoints(r.acmg.points ?? 0)} points)`
+          : r.acmg.framework === 'clingen'
           ? `the ClinGen points scale (${r.acmg.points ?? 0} points; the ACMG 2015 combining rules give ${r.acmg.table5 ?? 'the same'})`
           : `the ACMG/AMP 2015 combining rules${r.acmg.framework === 'clingen_table5' ? ' over the ClinGen SVI criteria' : ''}`}.
         Each criterion names its source and guideline.
@@ -548,7 +633,7 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
         {r.acmg.criteria.map((c) => (
           <li key={c.code + c.rationale} className="flex gap-2">
             <span className="w-36 shrink-0 font-mono text-xs pt-0.5">
-              <Term>{c.code}</Term>{c.strength ? ` (${c.strength.replace('_', ' ')})` : ''}
+              <Term>{c.code}</Term>{c.points != null ? ` (${fmtPoints(c.points)})` : c.strength ? ` (${c.strength.replace('_', ' ')})` : ''}
             </span>
             <span className="space-y-0.5">
               <span className="block">{c.rationale}</span>
@@ -566,7 +651,7 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
         ))}
         {!r.acmg.criteria.length && <li className="text-muted-foreground">No criteria met.</li>}
       </ul>
-      {(r.acmg.notes ?? []).map((n) => <p key={n} className="text-xs text-muted-foreground">{n}</p>)}
+      {(r.acmg.notes ?? []).map((n) => <p key={n} className="text-xs text-muted-foreground"><LongText text={n} /></p>)}
       <Markdown text={r.acmg.rationale} className="text-xs text-muted-foreground" />
     </div>
   )
@@ -589,7 +674,7 @@ export function ScoreView({ results, pending, events, ruleSet, selected, onSelec
     <div className="space-y-4">
       {bulk && !open && notices.map((e, i) => (
         <Dismissible key={i} role="alert" className="rounded-md bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
-          {e.message as string}
+          <LongText text={e.message as string} />
         </Dismissible>
       ))}
       {bulk && open && (
@@ -617,7 +702,7 @@ export function ScoreView({ results, pending, events, ruleSet, selected, onSelec
 
 const TOOL_LABEL: Record<string, string> = {
   ensembl_vep: 'Ensembl VEP', gnomad: 'gnomAD', clinvar: 'ClinVar', alphagenome_avi: 'AlphaGenome', gene_context: 'Gene context',
-  pvs1_helper: 'PVS1 helper', mavedb_functional: 'MaveDB', pubmed_literature: 'PubMed', lovd: 'LOVD',
+  pvs1_helper: 'PVS1 helper', mavedb_functional: 'MaveDB', pubmed_literature: 'Literature (LitVar2)', lovd: 'LOVD',
 }
 const toolLabel = (name: string) => TOOL_LABEL[name] ?? name.replace(/_/g, ' ')
 
@@ -658,7 +743,7 @@ function FailedTools({ r, onRerun }: { r: VariantResult; onRerun?: Rerun }) {
         {failed.map((f) => (
           <li key={f.skill} className="flex items-start justify-between gap-2">
             <span className="min-w-0 break-words text-xs">
-              <span className="font-medium">{toolLabel(f.skill)}</span>{f.error ? `: ${f.error}` : ''}
+              <span className="font-medium">{toolLabel(f.skill)}</span>{f.error && <>: <LongText text={f.error} max={160} /></>}
             </span>
             {onRerun && (
               <Button size="sm" variant="ghost" className="h-6 shrink-0 px-2 text-xs" disabled={!!busy} onClick={() => run(f.skill, [f.skill])}>
@@ -668,7 +753,7 @@ function FailedTools({ r, onRerun }: { r: VariantResult; onRerun?: Rerun }) {
           </li>
         ))}
       </ul>
-      {error && <p className="text-xs text-destructive">{error}</p>}
+      {error && <p className="text-xs text-destructive"><LongText text={error} /></p>}
     </Dismissible>
   )
 }
@@ -686,7 +771,7 @@ function VariantSection({ r, onRerun, report }: { r: VariantResult; onRerun?: Re
         <AcmgCriteria r={r} />
       </Section>
       <Section title="Literature">
-        <LiteratureList papers={r.literature} summary={r.literature_summary} />
+        <LiteratureList papers={r.literature} summary={r.literature_summary} queries={r.literature_queries} />
       </Section>
       {r.report && (
         <Section title="Report">
@@ -698,7 +783,7 @@ function VariantSection({ r, onRerun, report }: { r: VariantResult; onRerun?: Re
         <div className="mt-2"><EvidenceList evidence={r.evidence} /></div>
       </details>
       {r.errors.map((e) => (
-        <Dismissible key={e} className="text-xs text-destructive">{e}</Dismissible>
+        <Dismissible key={e} className="text-xs text-destructive"><LongText text={e} /></Dismissible>
       ))}
     </section>
   )
@@ -711,20 +796,25 @@ const CLASS_SHORT: Record<string, string> = {
 
 function resultPoints(r: VariantResult): number {
   if (typeof r.acmg?.points === 'number') return r.acmg.points
+  if (r.acmg?.framework === 'tr') return 0
   return (r.acmg?.criteria ?? []).reduce((sum, c) => sum + criterionPoints(c.code, c.strength).points, 0)
 }
 
 // A VCF's variants, most pathogenic first: by class, then by ClinGen points. Failed and
 // still-running variants follow.
-// What decided the class, for the list: the ClinGen points (BA1 overrides them), or under the combining-rule
+// What decided the class, for the list: the ClinGen total points (BA1 counted as −8), or under the combining-rule
 // sets the criteria met, since there the class does not follow from points.
 function ClassBasis({ r, ruleSet }: { r: VariantResult; ruleSet: RuleSet }) {
   if (!r.acmg) return <span className="text-muted-foreground">–</span>
   const criteria = r.acmg.criteria ?? []
+  if (r.acmg.framework === 'tr') {
+    const s = r.acmg.repeat
+    return <span className="font-sans text-xs">{s ? `${s.count} × ${s.motif}` : `${r.variant.repeat_count ?? '?'} × ${r.variant.motif ?? '?'}`}</span>
+  }
   if (ruleSet === 'clingen') {
-    if (criteria.some((c) => c.code === 'BA1')) return <span title="BA1 (stand-alone benign) gives Benign whatever the points">BA1</span>
     const pts = resultPoints(r)
-    return <span title={`${pts} points: ≥10 P, 6 to 9 LP, 0 to 5 VUS, −1 to −6 LB, ≤ −7 B`}>{pts > 0 ? `+${pts}` : pts}</span>
+    const ba1 = criteria.some((c) => c.code === 'BA1') ? ' BA1 (stand-alone benign) counts as −8 and gives Benign on its own.' : ''
+    return <span title={`${pts} points: ≥10 P, 6 to 9 LP, 0 to 5 VUS, −1 to −6 LB, ≤ −7 B.${ba1}`}>{pts > 0 ? `+${pts}` : pts}</span>
   }
   const short = (c: { code: string; strength?: string | null }) => {
     const p = criterionPoints(c.code, c.strength)
@@ -821,7 +911,7 @@ function VariantList({ results, pending, events, onOpen, ruleSet }: {
                 </td>
                 <td className="px-2 py-2 text-xs" colSpan={4}>
                   {failed.has(v.variant_id)
-                    ? <span className="text-destructive" title={failed.get(v.variant_id)}>Failed: {failed.get(v.variant_id)}</span>
+                    ? <span className="text-destructive">Failed: <LongText text={failed.get(v.variant_id) ?? ''} max={120} /></span>
                     : finished ? 'Not interpreted' : started.has(v.variant_id) ? <>Scoring<Dots /></> : 'Waiting'}
                 </td>
               </tr>
@@ -837,13 +927,13 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
   const agent = (e.agent as string) ?? ''
   switch (e.type) {
     case 'normalizing':
-      return { title: `Normalizing ${e.input as string}` }
+      return { title: `Normalizing ${clip(e.input as string)}` }
     case 'vcf_parsed':
       return { title: `VCF read: ${e.records as number} records, ${e.build as string}` }
     case 'normalized':
       return { title: `Normalized → ${(e.variants as NormalizedVariant[]).map((v) => shortSeq(v.build_variant_id)).join(', ')}` }
     case 'normalization_error':
-      return { title: `Could not normalize ${e.input as string}`, detail: e.error as string, tone: 'error' }
+      return { title: `Could not normalize ${clip(e.input as string)}`, detail: `${e.error as string}\n\nInput: ${e.input as string}`, tone: 'error' }
     case 'variant_started':
       return { title: `Interpreting ${shortSeq(e.variant_id as string)} (${(e.index as number) + 1}/${e.total as number})` }
     case 'agent_started':
@@ -894,11 +984,11 @@ function StepList({ events }: { events: JobEvent[] }) {
         const { title, detail, tone } = describe(e)
         return (
           <li key={e.seq} className="border-l-2 pl-3">
-            <div className={tone === 'error' ? 'text-destructive' : ''}>{title}</div>
+            <div className={tone === 'error' ? 'text-destructive' : ''}><LongText text={title} /></div>
             {detail && (
               <details>
                 <summary className="cursor-pointer text-xs text-muted-foreground">details</summary>
-                <pre className="mt-1 whitespace-pre-wrap break-words text-xs text-muted-foreground">{detail}</pre>
+                <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap text-xs text-muted-foreground [overflow-wrap:anywhere]">{detail}</pre>
               </details>
             )}
           </li>

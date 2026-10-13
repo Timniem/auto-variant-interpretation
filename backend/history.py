@@ -1,10 +1,10 @@
 """Saved jobs: every finished job is written to disk so its results can be
 reopened later, also after a restart (the sidebar history).
 
-One file per job in backend/.local/history/ (AVI_HISTORY_DIR overrides),
+One file per job in backend/.local/history/ (VARIANT_INTERPRETER_HISTORY_DIR overrides),
 next to the settings file and, like it, git-ignored. A job holds what was read
 from the VCF (variants, genes, results), so each file is encrypted with the same
-key as the API keys (settings.encrypt: AVI_SECRET_KEY, else .local/secret.key)
+key as the API keys (settings.encrypt: VARIANT_INTERPRETER_SECRET_KEY, else .local/secret.key)
 and written with mode 600. Files saved before encryption are encrypted at
 startup (encrypt_stored). A file that cannot be decrypted (the key changed) is
 skipped, with a warning in the backend log.
@@ -19,11 +19,12 @@ from typing import Any, Dict, List, Optional
 
 import settings
 from settings import SETTINGS_PATH
+from appenv import env
 
-HISTORY_DIR = Path(os.environ.get("AVI_HISTORY_DIR", SETTINGS_PATH.parent / "history"))
+HISTORY_DIR = Path(env("HISTORY_DIR", SETTINGS_PATH.parent / "history"))
 MAX_LISTED = 200
 _ID = re.compile(r"^[0-9a-f]{12}$")
-log = logging.getLogger("avi.history")
+log = logging.getLogger("variant_interpreter.history")
 
 
 def _path(job_id: str) -> Optional[Path]:
@@ -56,7 +57,7 @@ def _read(path: Path) -> Optional[str]:
     try:
         return settings._fernet().decrypt(raw[len(settings.ENCRYPTED):].encode()).decode()
     except InvalidToken:
-        log.warning("saved job %s cannot be decrypted (AVI_SECRET_KEY or secret.key changed); skipped", path.stem)
+        log.warning("saved job %s cannot be decrypted (VARIANT_INTERPRETER_SECRET_KEY or secret.key changed); skipped", path.stem)
         return None
 
 

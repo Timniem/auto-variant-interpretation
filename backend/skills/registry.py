@@ -11,8 +11,10 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 import settings
+from normalization.sv import is_sv
 from request_log import describe_error
 
+from . import _polite
 from ._retry import RetryTransport
 from .base import CaseContext, Skill, SkillError, SkillResult
 
@@ -59,6 +61,8 @@ def missing_packages(skill: Skill) -> List[str]:
     return [req for module, req in skill.required_packages.items() if not _importable(module)]
 
 
+STRUCTURAL = {"cnv": "CNVs (large deletions and duplications)", "sv": "structural variants (inversions, insertions, translocations)",
+              "tr": "tandem repeats"}
 NULL_TERMS = {"stop_gained", "frameshift_variant", "splice_donor_variant", "splice_acceptor_variant", "start_lost"}
 _APPLIES = {
     "missense": (lambda ctx: "missense_variant" in (ctx.annotations.get("consequence") or []),
@@ -74,7 +78,16 @@ _APPLIES = {
 
 def not_applicable(skill: Skill, ctx: CaseContext) -> Optional[str]:
     """Why the skill does not fit this variant's effect, or None when it does."""
+    # Structural kinds: a skill lists the ones it handles ("cnv", "sv", "tr"); without any it is for small variants only.
+    kinds = set(skill.applies_to) & set(STRUCTURAL)
+    kind = getattr(ctx.variant, "kind", None) if is_sv(ctx.variant) else None
+    if kind and kind not in kinds:
+        return "Only for small variants" if not kinds else f"Only for {' and '.join(STRUCTURAL[k] for k in sorted(kinds))}"
+    if not kind and kinds:
+        return f"Only for {' and '.join(STRUCTURAL[k] for k in sorted(kinds))}"
     for need in skill.applies_to:
+        if need in STRUCTURAL:
+            continue
         check, reason = _APPLIES[need]
         if not check(ctx):
             return reason[0].upper() + reason[1:]
@@ -94,7 +107,11 @@ def describe() -> List[Dict[str, Any]]:
             "optional_secrets": s.optional_secrets,
             "missing_secrets": missing_secrets(s),
             "missing_packages": missing_packages(s),
+            "data_files": s.data_files,
+            "missing_files": s.missing_files(),
             "available": not missing_secrets(s) and not missing_packages(s),
+            # works only after extra setup: a key, an extra package or a local data file (an optional key alone does not count)
+            "optional": bool(s.required_secrets or s.required_packages or s.data_files),
             "prefetchable": s.prefetchable,
             "toolbox": s.toolbox,
             "parameters": s.parameters,
@@ -136,6 +153,30 @@ async def _stamp(skill: Skill, ctx: CaseContext, http: httpx.AsyncClient, result
         e.version = e.version or version
 
 
+async def _within_timeout(coro: Any, timeout: float) -> Any:
+    """Like asyncio.wait_for, but time spent waiting for a service's rate limit (_polite) does not count."""
+    box = [0.0]
+    token = _polite.waited.set(box)
+    try:
+        task = asyncio.ensure_future(coro)  # copies the context, so the task adds its waits to box
+    finally:
+        _polite.waited.reset(token)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    try:
+        while True:
+            left = start + timeout + box[0] - loop.time()
+            if left <= 0:
+                task.cancel()
+                raise asyncio.TimeoutError
+            done, _ = await asyncio.wait({task}, timeout=left)
+            if done:
+                return task.result()
+    except BaseException:
+        task.cancel()
+        raise
+
+
 async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None,
               http: Optional[httpx.AsyncClient] = None) -> SkillResult:
     """Run a skill. Never raises: failures come back as ok=False results."""
@@ -153,7 +194,7 @@ async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None
         return SkillResult(skill=name, ok=False, error=problem)
 
     owns_client = http is None
-    http = http or httpx.AsyncClient(timeout=skill.timeout, headers={"User-Agent": "auto-variant-interpreter/0.1"},
+    http = http or httpx.AsyncClient(timeout=skill.timeout,  # User-Agent, rate and cache: _polite.py
                                      transport=RetryTransport())
     try:
         for needed in skill.needs:
@@ -164,7 +205,7 @@ async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None
         for wanted in skill.wants:  # helpful but optional: a failure here does not stop this skill
             if wanted not in ctx.ran:
                 await run(wanted, ctx, http=http)
-        result = await asyncio.wait_for(skill.run(ctx, http, **args), timeout=skill.timeout)
+        result = await _within_timeout(skill.run(ctx, http, **args), skill.timeout)
         if result.ok and name not in ctx.ran:
             ctx.ran.append(name)
         if result.ok:

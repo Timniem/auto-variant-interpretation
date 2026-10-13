@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from tests.test_agents_skills import BRCA1  # also sets AVI_SETTINGS_PATH
+from tests.test_agents_skills import BRCA1  # also sets VARIANT_INTERPRETER_SETTINGS_PATH
 
 from normalization import NormalizedVariant
 from services import report
@@ -34,36 +34,13 @@ SAME = [entry("0000100001", "c.5000C>T", "g.41197694C>T", "g.43045712G>A", "func
 OTHER = [entry("0000100003", "c.5000C>G", "g.41197694C>G", "g.43045712G>C", "functionNotAffected", "functionNotAffected")]
 
 
-# The public variant listing (/variants/in_gene) as LOVD3 prints it: header cells carry the column id, each data
-# row's id is "vog id:transcript id"; cells hold HTML.
 CLASSES = {"0000100001": ("pathogenic (dominant)", "ACMG"), "0000100002": ("likely pathogenic", "curator"),
            "0000100003": ("benign", "ACMG")}
-FIELDS = ["geneid", "id_ncbi", "VariantOnTranscript/DNA", "VariantOnTranscript/Protein", "VariantOnGenome/DNA",
-          "VariantOnGenome/ClinicalClassification", "VariantOnGenome/ClinicalClassification/Method", "owned_by_"]
-
-
-def view_list(rows, with_class=True):
-    fields = [f for f in FIELDS if with_class or "Classification" not in f]
-    head = "".join(f'<TH valign="top" data-allow_find_replace="0" data-fieldname="{f}"><IMG src="gfx/trans.png"><BR>'
-                   f'<DIV>{f.split("/")[-1]}</DIV><INPUT type="text" name="search_{f}"></TH>' for f in fields)
-    body = ""
-    for r in rows:
-        cls, method = CLASSES[r["id"]]
-        cells = {"geneid": "BRCA1", "id_ncbi": "NM_007294.3", "VariantOnTranscript/DNA": r["Variant/DNA"][0].replace(">", "&gt;"),
-                 "VariantOnTranscript/Protein": "p.(Thr1667Ile)", "VariantOnGenome/DNA": r["variant_genomic"]["hg19"].split(":")[1].replace(">", "&gt;"),
-                 "VariantOnGenome/ClinicalClassification": cls, "VariantOnGenome/ClinicalClassification/Method": method,
-                 "owned_by_": '<SPAN class="custom_link" onmouseover="x">J. Submitter</SPAN>'}
-        body += (f'<TR class="data" id="{int(r["id"])}:00012" valign="top" data-href="{SHARED}/variants/{r["id"]}#00012">'
-                 + "".join(f"\n          <TD>{cells[f]}</TD>" for f in fields) + "</TR>")
-    return (f'<HTML><BODY><TABLE border="0"><TR><TD>menu</TD></TR></TABLE><FORM><DIV id="viewlistDiv_CustomVL_IN_GENE">'
-            f'<TABLE border="0" class="data" id="viewlistTable_CustomVL_IN_GENE"><THEAD><TR>{head}</TR></THEAD>{body}</TABLE>'
-            f'</DIV></FORM></BODY></HTML>')
 
 
 class FakeLovd:
-    def __init__(self, gene_known=True, down=False, with_class=True, list_down=False):
+    def __init__(self, gene_known=True, down=False):
         self.gene_known, self.down, self.calls = gene_known, down, []
-        self.with_class, self.list_down = with_class, list_down
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -71,17 +48,13 @@ class FakeLovd:
         url = urlparse(str(request.url))
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         self.calls.append((url.path, query))
-        if url.path.endswith("/variants/in_gene"):
-            if self.list_down:
-                return httpx.Response(503, text="busy")
-            dna = query.get("search_VariantOnTranscript/DNA", "").strip('="')
-            rows = [r for r in SAME + OTHER if r["Variant/DNA"][0] == dna and query.get("search_geneid") == '="BRCA1"']
-            return httpx.Response(200, text=view_list(rows, self.with_class))
+        if not url.path.startswith("/shared/api/rest.php/"):
+            raise AssertionError(f"only LOVD's API may be called, not {url.path}")
         if not self.gene_known or not url.path.endswith("/variants/BRCA1"):
             return httpx.Response(404, text="This gene does not exist.")
         if query.get("search_Variant/DNA") == "c.5000C>T":
             return httpx.Response(200, json=SAME)
-        if query.get("search_position") in ("g.43045712", "g.41197694"):
+        if query.get("search_position") == "g.41197694":
             return httpx.Response(200, json=SAME + OTHER)
         return httpx.Response(404, json=[])
 
@@ -101,55 +74,42 @@ class LovdTests(unittest.TestCase):
         self.assertEqual((exact.data["entries"], exact.data["times_reported"]), (2, 3))
         self.assertEqual([(e["short"], e["count"]) for e in exact.data["concluded"]], [("+", 1), ("+?", 1)])
         self.assertEqual(exact.data["consensus"], "pathogenic")
-        self.assertEqual([(x["label"], x["methods"], x["count"]) for x in exact.data["classifications"]],
-                         [("Pathogenic", ["ACMG"], 1), ("Likely pathogenic", ["curator"], 1)])
-        first = exact.data["records"][0]["classification"]
-        self.assertEqual((first["raw"], first["note"], first["method"]), ("pathogenic (dominant)", "dominant", "ACMG"))
-        self.assertIn("Clinical classification: Pathogenic ×1 (ACMG), Likely pathogenic ×1 (curator).", exact.summary)
-        self.assertEqual(exact.scores[0].name, "clinical classification")
+        self.assertEqual((exact.data["classifications"], exact.data["classifications_read"]), ([], False))
+        self.assertNotIn("Clinical classification", exact.summary)  # not in LOVD's API
+        self.assertEqual(exact.scores[0].name, "concluded effect")
+        self.assertEqual(exact.scores[0].direction, "pathogenic")
         self.assertEqual(exact.links[0], f"{SHARED}/variants/0000100001")
         self.assertIn("Global Variome shared LOVD: 2 entries, reported 3 time(s)", exact.summary)
-        self.assertEqual(exact.scores[0].direction, "pathogenic")
-        nearby_cls = next(e for e in result.evidence if e.data.get("match") == "position")
-        self.assertIn("c.5000C>G: Benign", nearby_cls.summary)
-        nearby = next(e for e in result.evidence if e.data.get("match") == "position")
-        self.assertEqual([r["id"] for r in nearby.data["records"]], ["0000100003"])
-        # Searched by its own (GRCh38) position and by c. on the MANE transcript, with the effects asked for.
-        queries = [q for _, q in fake.calls]
-        self.assertIn("g.43045712", [q.get("search_position") for q in queries])
-        self.assertIn("c.5000C>T", [q.get("search_Variant/DNA") for q in queries])
-        api = [q for path, q in fake.calls if "/api/rest.php/" in path]
-        self.assertTrue(all(q["show_variant_effect"] == "1" and q["format"] == "application/json" for q in api))
-        listing = [q for path, q in fake.calls if path.endswith("/variants/in_gene")]
-        self.assertEqual(listing[0], {"search_geneid": '="BRCA1"', "search_VariantOnTranscript/DNA": '="c.5000C>T"', "page_size": "1000"})
+        # One request: the c. on the MANE transcript (no GRCh37 position for this GRCh38 input), effects asked for.
+        self.assertEqual(len(fake.calls), 1)
+        path, query = fake.calls[0]
+        self.assertEqual(path, "/shared/api/rest.php/variants/BRCA1")
+        self.assertEqual(query, {"search_Variant/DNA": "c.5000C>T", "show_variant_effect": "1", "format": "application/json"})
 
-    def test_view_list_parsing(self):
-        fields, rows = lovd.parse_view_list(view_list(SAME))
-        self.assertEqual(fields, FIELDS)
-        self.assertEqual(rows[0]["_row_id"], "100001:00012")
-        self.assertEqual(rows[0]["VariantOnTranscript/DNA"], "c.5000C>T")
-        self.assertEqual(rows[0]["owned_by_"], "J. Submitter")
+    def test_classification_values(self):
         self.assertEqual(lovd.classification("VUS")["label"], "Uncertain significance")
         self.assertEqual(lovd.classification("pathogenic (!)")["note"], "exception, see the entry")
         self.assertEqual(lovd.classification("association")["label"], "Association")
         self.assertIsNone(lovd.classification("NA"))
         self.assertIsNone(lovd.classification("-"))
 
-    def test_classification_missing_or_unreadable_keeps_the_effects(self):
-        for fake in (FakeLovd(with_class=False), FakeLovd(list_down=True)):
-            result = run_lovd(CaseContext(variant=BRCA1, annotations=dict(ANN)), fake)
-            exact = next(e for e in result.evidence if e.data.get("match") == "exact")
-            self.assertEqual((exact.data["classifications"], exact.data["classifications_read"]), ([], False))
-            self.assertIn("Clinical classification: not available.", exact.summary)
-            self.assertEqual(exact.data["consensus"], "pathogenic")  # from the concluded effects
-            self.assertEqual(exact.scores[0].name, "concluded effect")
-
     def test_grch37_input_matches_on_hg19(self):
         v37 = NormalizedVariant(chrom="17", pos=41197694, ref="C", alt="T", build="GRCh37",
                                 input="17-41197694-C-T", input_format="vcf", left_aligned=True)
-        result = run_lovd(CaseContext(variant=v37, annotations={"gene": "BRCA1"}), FakeLovd())  # no c. to search on
+        fake = FakeLovd()
+        result = run_lovd(CaseContext(variant=v37, annotations={"gene": "BRCA1"}), fake)  # no c. to search on
         exact = next(e for e in result.evidence if e.data.get("match") == "exact")
         self.assertEqual(exact.data["entries"], 2)
+        nearby = next(e for e in result.evidence if e.data.get("match") == "position")  # same request, other entries there
+        self.assertEqual([r["id"] for r in nearby.data["records"]], ["0000100003"])
+        self.assertIn("c.5000C>G: -", nearby.summary)
+        self.assertEqual([q.get("search_position") for _, q in fake.calls], ["g.41197694"])
+
+    def test_nothing_to_search_on(self):
+        fake = FakeLovd()
+        result = run_lovd(CaseContext(variant=BRCA1, annotations={"gene": "BRCA1"}), fake)
+        self.assertEqual(result.evidence[0].data, {"found": False, "searched": False})
+        self.assertEqual(fake.calls, [])
 
     def test_conflicting_conclusions(self):
         records = [lovd._record(SHARED, r) for r in SAME + OTHER]
@@ -189,10 +149,7 @@ class LovdTests(unittest.TestCase):
         result = {"variant": BRCA1.model_dump(), "annotations": ctx.annotations, "acmg": acmg,
                   "acmg_by_framework": {"clingen": acmg}, "evidence": [e.model_dump() for e in lovd_result.evidence]}
         html = report.render(result, None, "clingen")
-        self.assertIn("Global Variome shared LOVD</a>:</b> Pathogenic ×1 (ACMG)", html)
         self.assertIn("2 entries, reported 3 time(s)", html)
-        self.assertIn("Pathogenic ×1 (ACMG), Likely pathogenic ×1 (curator)", html)
-        self.assertIn("<td>Pathogenic (dominant)</td><td>ACMG</td>", html)
         self.assertIn("Affects function (+) ×1", html)
         self.assertIn(f'href="{SHARED}/variants/0000100002"', html)
         used = {s["name"]: s["used_for"] for s in report.all_sources(result)}

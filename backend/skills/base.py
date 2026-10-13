@@ -9,12 +9,13 @@ To add a skill, drop a module in this package with a Skill subclass. The
 registry finds it on startup.
 """
 
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 import httpx
 from pydantic import BaseModel, Field
 
 from normalization import NormalizedVariant
+from normalization.sv import NormalizedSV
 
 
 Direction = Literal["pathogenic", "benign", "neutral"]
@@ -102,7 +103,8 @@ class CaseContext(BaseModel):
 
     model_config = {"arbitrary_types_allowed": True}
 
-    variant: NormalizedVariant
+    # A CNV is a NormalizedSV; tried first, so a saved CNV case is restored as one.
+    variant: Annotated[Union[NormalizedSV, NormalizedVariant], Field(union_mode="left_to_right")]
     hpo_terms: List[str] = Field(default_factory=list)
     # Facts earlier skills worked out (gene, HGVS, rsIDs), shared between skills.
     annotations: Dict[str, Any] = Field(default_factory=dict)
@@ -144,6 +146,12 @@ class Skill:
     # How criteria and the report name this skill's source, and its data release when it is fixed.
     source_name: str = ""
     source_version: Optional[str] = None
+
+    # Local data files the skill reads (e.g. "DATA/DGV.GS.hg38.gff3"); missing_files says which are not there.
+    data_files: List[str] = []
+
+    def missing_files(self) -> List[str]:
+        return []
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         raise NotImplementedError

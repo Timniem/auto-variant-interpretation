@@ -9,7 +9,7 @@ import httpx
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.test_agents_skills import BRCA1, PROTEIN_SEQ, fake_pdb, patched_http, run  # also sets AVI_SETTINGS_PATH
+from tests.test_agents_skills import BRCA1, PROTEIN_SEQ, fake_pdb, patched_http, run  # also sets VARIANT_INTERPRETER_SETTINGS_PATH
 
 from skills import CaseContext, registry  # noqa: E402
 from skills.protein_change import grantham  # noqa: E402

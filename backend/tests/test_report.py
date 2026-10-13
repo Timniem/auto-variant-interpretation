@@ -8,7 +8,7 @@ from unittest import mock
 
 import httpx
 
-from tests.test_agents_skills import BRCA1, patched_http  # also sets AVI_SETTINGS_PATH
+from tests.test_agents_skills import BRCA1, patched_http  # also sets VARIANT_INTERPRETER_SETTINGS_PATH
 
 from services import report
 from services.acmg_rules import apply_rules

@@ -16,7 +16,13 @@ input (variant text)
 ## ACMG criteria by rules
 
 No model decides the classification. The model only reads
-the PubMed abstracts and reports, per paper, the facts the rules count.
+the PubMed abstracts and reports, per paper, the facts the rules count. Papers
+come from NCBI's LitVar2 only, which text-mines PubMed abstracts and PMC full
+texts for every notation of a variant. The variant is looked up by rsID, else by
+gene plus c. or p. HGVS; the newest papers it links (10 by default) are read from
+PubMed. There is no free-text PubMed search: it matched HGVS poorly and fell back
+to papers on the gene. The literature section shows the LitVar2 variant and links
+to its papers on PubMed.
 `services/acmg_rules.py` applies each criterion when the evidence passes a
 threshold (all in `RULES` at the top of that file). Every criterion carries its
 source, the guideline it follows, and a note where it departs from it; the
@@ -43,42 +49,184 @@ set"; `RULES["framework"]` is the default):
 | PS4 | two or more unrelated affected patients across the papers, de novo probands excluded, if PM2 is met: moderate | ACMG 2015 note 2 |
 | PS2 / PM6 | reported de novo, parentage confirmed / assumed; `clingen`: 1 point per confirmed, 0.5 per assumed (0.5 supporting, 1 moderate, 2 strong, 4 very strong) | ACMG 2015, ClinGen SVI de novo |
 | PP1 | informative segregating meioses: 3 supporting, 5 moderate, 7 strong | ACMG 2015, Jarvik & Browning 2016 |
-| PS1 / PM5, one | ClinVar records (1+ star) changing the same residue: same amino-acid change, different nucleotide (PS1 strong) or another missense (PM5 moderate); one step lower unless the record is Pathogenic with 2+ stars; not when SpliceAI predicts a splice effect | ACMG 2015, Walker 2023 |
+| PS1 / PM5, one | ClinVar records (1+ star) changing the same residue: same amino-acid change, different nucleotide (PS1 strong; also another base at the same position) or another missense (PM5 moderate); one step lower unless the record is Pathogenic with 2+ stars; not when SpliceAI predicts a splice effect | ACMG 2015, Walker 2023 |
 | PM4 | in-frame insertion or deletion, or stop loss (repeat regions not checked) | ACMG 2015 |
 | PP2 | missense in a gene with gnomAD missense Z ≥ 3.09 (whether missense is a common mechanism is not checked, flagged) | ACMG 2015 |
 
 ClinVar's own classification of the variant is shown under ours and is not
 counted (ClinGen SVI retired PP5/BP6, Biesecker 2018). When a reviewed ClinVar
 call (2+ stars, no conflicts) points another way, the result says so and asks
-to review the submissions.
+to review the submissions. The exception is a ClinGen expert panel (3 stars) or
+practice guideline (4 stars): that panel has already weighed the full evidence,
+so its class becomes the class, with "Expert panel · rules: …" under
+it and a note. The criteria and points shown are still the rules' own.
 
 LOVD's entries for the variant are shown the same way, not counted. The `lovd`
 skill searches the Global Variome shared LOVD (databases.lovd.nl/shared; fixed,
-not a setting). For each entry it shows the clinical classification
-(pathogenic, likely pathogenic, VUS, likely benign, benign, with suffixes such as
-"(dominant)") and its method (ACMG, ENIGMA, curator, ...), plus the variant
-effect the submitter reported and the curator concluded (+, +?, ?, -?, -), how
-often it was reported, the owner and dates.
+not a setting) for the variant effect the submitter reported and the curator
+concluded (+, +?, ?, -?, -), how often it was reported, the owner and dates; each
+entry links to LOVD.
 
-Two public LOVD3 pages are read:
-- the REST API, `{base}/api/rest.php/variants/{GENE}?search_position=g.…&show_variant_effect=1&format=application/json`
-  (and a search on the c. of the MANE transcript), for the entries, positions on
-  both builds and the effects;
-- the variant listing the website shows, `{base}/variants/in_gene?search_geneid="GENE"&search_VariantOnTranscript/DNA="c.…"`,
-  for the `VariantOnGenome/ClinicalClassification` and `/Method` columns, which
-  the REST API leaves out. Rows join on the entry id. When a database has no
-  such column, or the page can't be read, the card falls back to the effects.
-
-Positions are searched on the database's own build (the shared LOVD is hg19):
-a GRCh38 variant is found through its c. on the MANE transcript, or its GRCh37
-position when the input was lifted from GRCh37, and every hit is checked against
-the variant before it counts. The card shows the classifications (entries on
-hover, amber when they conflict); the report lists every entry with its link.
+Only LOVD's REST API is used, as its terms of service require, with one request
+per variant: `{base}/api/rest.php/variants/{GENE}?search_position=g.…&position_match=partial&show_variant_effect=1&format=application/json`
+on the GRCh37 position when it is known (the shared LOVD is hg19; this also returns
+other entries at the position), otherwise `search_Variant/DNA=c.…` on the MANE
+transcript. Every hit is checked against the variant before it counts. The
+clinical classification column (pathogenic … benign, with the method) is not in
+the API, so it is not shown; the website page linked from each entry has it.
 
 Criteria that need case data or curation (PM3/BP2, BS4, PP4, BS2,
 PM1, BP3, BP5, BP7) are listed as not evaluated. Literature
 counts come from abstracts read by a model and may count the same patient
 twice; the result says to check the papers.
+
+## CNVs (large deletions and duplications)
+
+CNVs follow their own path, chosen automatically per variant, so a VCF can mix
+SNVs and CNVs:
+
+```
+CNV text or VCF record
+  → normalization/sv.py      interval record: build, chrom, start..end, DEL/DUP, copy number,
+                             breakpoint uncertainty (outer/inner); id e.g. 22-18912231-21465672-DEL
+  → chains/cnv.yaml          cnv_genes (Ensembl), clingen_cnv (ClinGen dosage genes and regions),
+                             cnv_constraint (gnomAD pLI/LOEUF), gnomad_sv (gnomAD-SV), colorsdb
+                             (CoLoRSdb long-read SVs), dgv_gs (DGV Gold Standard), decipher_cnv
+                             (DECIPHER population CNVs; the last three are local files), clinvar_cnv
+  → services/cnv_rules.py    ACMG/ClinGen CNV points (Riggs et al. 2020)
+```
+
+Accepted input: a VCF record with a symbolic ALT (`<DEL>`, `<DUP>`, `<DUP:TANDEM>`,
+`<CNV>` with CN, `<CN0>`...; END or SVLEN; CIPOS/CIEND), a sequence-resolved
+deletion of 1 kb or more, ISCN (`arr[GRCh38] 22q11.21(18912231_21465672)x1`), a
+region with a type (`chr22:18912231-21465672 del`, `... x3`), or genomic HGVS with
+uncertain breakpoints (`NC_000022.11:g.(?_18912231)_(21465672_?)del`). Deletions and
+duplications under 1 kb with exact coordinates stay small variants. Database records
+are matched by overlap (reciprocal overlap, containment), not by an exact key.
+
+Scored automatically: sections 1 (genomic content), 2 (haploinsufficient or
+triplosensitive genes and regions, benign regions, genes cut by a breakpoint with
+exon-level PVS1 for intragenic events, HI predictors), 3 (number of protein-coding
+genes) and 4O (common events in gnomAD-SV, CoLoRSdb, the DGV Gold Standard or DECIPHER). Not scored yet: 4A-4N (published cases,
+de novo, segregation) and section 5 (inheritance). A ClinVar CNV with at least 80%
+reciprocal overlap is shown next to the class, not counted.
+
+DECIPHER's population CNV download is read from a local file: put
+`population_cnv_grch38.txt` in a `DATA` folder next to `backend/` (or set
+`VARIANT_INTERPRETER_DECIPHER_CNV_PATH`). Its frequencies are per person in each control study (DDD
+parents, Affymetrix 6.0, the 42M-probe array studies...). A record counts as common
+for 4O at 1% or more in a study of at least 100 people, so the 40-sample array
+studies are listed but never decide 4O. 4O counts once, from whichever of gnomAD-SV
+and DECIPHER meets it. Without the file the tool shows as failed and gnomAD-SV alone
+decides 4O.
+
+Two more population sources are read from local files in the same `DATA` folder, chosen
+because they add what the others lack rather than repeat them:
+
+- CoLoRSdb (Consortium of Long Read Sequencing, on Zenodo): SVs from PacBio HiFi genomes
+  of healthy people, which find insertions and SVs in repeats that short-read gnomAD-SV
+  misses. Put its SV VCF (a name with `CoLoRSdb`, `.vcf` or `.vcf.gz`) in `DATA`, or set
+  `VARIANT_INTERPRETER_COLORSDB_PATH`. It is used for CNVs and for the other SVs; common is AF of 1% or
+  more among at least 200 alleles.
+- DGV Gold Standard (dgv.tcag.ca, Downloads, `DGV.GS.hg38.gff3`): curated CNVs from many
+  array and sequencing control studies, merged and seen in at least two of them. Put the
+  file in `DATA`, or set `VARIANT_INTERPRETER_DGV_GS_PATH`. Its inner boundaries are matched; common is a
+  frequency of 1% or more among at least 100 samples tested. CNVs only.
+
+All three files (DECIPHER, DGV Gold Standard, CoLoRSdb), and the OMIM files below, can be fetched
+into `DATA` with `python scripts/download_data.py` (standard library only; files already there are
+skipped, `--force` downloads again, `dgv`/`decipher`/`colorsdb`/`ncbi`/`omim` picks some). For CoLoRSdb it takes
+the newest Zenodo version of the record, falling back to v1.2.0.
+
+4O is checked in this order and counted once: gnomAD-SV, CoLoRSdb, DGV Gold Standard,
+DECIPHER. A missing file shows its tool as failed and the others still decide. The full
+DGV database is left out on purpose: it holds single-study calls that the Gold Standard
+already curates.
+
+### OMIM morbid genes
+
+Every variant card shows a round OMIM icon in its row of genome browser links: filled when the gene is OMIM
+morbid (OMIM links it to at least one phenotype), an outline when it only has an OMIM
+entry, nothing otherwise.
+Hovering lists the phenotypes with MIM number, inheritance and mapping key; clicking
+opens the OMIM entry. CNV and SV summaries list the OMIM morbid genes, and their gene tables get
+an OMIM column. No OMIM key is needed: `python scripts/download_data.py ncbi omim` fetches
+
+- NCBI's `gene_condition_source_id` (ClinVar FTP): the gene-disease pairs NCBI takes from
+  OMIM. This decides morbid.
+- OMIM's `mim2gene.txt`, the one OMIM file offered without registration: which genes have an
+  OMIM entry, and their MIM numbers (for the outline icon and the link).
+
+Without the NCBI file, Monarch's causal gene-disease links with OMIM as source are used, for
+the variant's gene only (the CNV and SV gene tables then have no OMIM column). A
+`genemap2.txt` you already have under an OMIM licence is still read when it is in `DATA`
+(or `VARIANT_INTERPRETER_OMIM_GENEMAP_PATH`), and adds mapping keys and inheritance; it is
+never downloaded.
+
+A VCF is read in file order, like any other: the first 100 distinct variants are
+interpreted, whatever their type. The two records of a translocation (BND mates)
+count as one variant.
+
+## Other structural variants (inversions, insertions, translocations)
+
+Inversions, insertions (including mobile elements), translocations/breakends and
+complex SVs take a third path, also chosen per variant:
+
+```
+SV text or VCF record
+  → normalization/sv.py      breakpoints: <INV>, <INS>, <INS:ME:ALU>, <CPX> (CPX_TYPE), <TRA>/<CTX>
+                             with CHR2, bracket breakends (G]17:198982]), sequence-resolved
+                             insertions of 1 kb or more, `chr7:1000-80000 inv`, HGVS `...inv`.
+                             Ids e.g. 5-5300-7000-INV, 3-1000-INS-ALU-300, 2-321681-17-198982-BND
+                             (a breakend is written lower side first, so both mate records match)
+  → chains/sv.yaml           sv_breakpoints (Ensembl genes at each breakpoint, exon/intron and
+                             coding or not; ClinGen dosage; dosage genes within 1 Mb), gnomad_sv,
+                             colorsdb (CoLoRSdb long-read SVs, local file)
+  → services/sv_rules.py     the CNV points carried over to the breakpoints
+```
+
+No published ACMG/ClinGen standard exists for these, and every criterion says so.
+A breakpoint that splits a haploinsufficient gene (ClinGen HI 3) inside its coding
+sequence counts as losing the gene (2E, +0.90); an insertion counts only inside a
+coding exon, and an inversion with both ends in one intron does not count. Other
+genes cut give 2L (0); no gene and no dosage-sensitive gene within 1 Mb gives 1B
+(−0.60); dosage-sensitive genes near a breakpoint are listed as possible position
+effects (PE, no points); a common same-type gnomAD-SV or CoLoRSdb event (within 500 bp for
+insertions and breakends, 50% reciprocal overlap otherwise) gives 4O (−1). The CNV
+class thresholds apply. Not evaluated: published cases, de novo, segregation,
+inheritance, and hidden losses at the junctions of a balanced event.
+
+## Tandem repeats
+
+Repeat expansions (Huntington, fragile X, C9orf72, RFC1...) and other tandem repeats take a
+fourth path:
+
+```
+repeat VCF record
+  → normalization/sv.py      <CNV:TR> (VCF 4.4: RUS with RUC or RB; or ExpansionHunter's RU with FORMAT
+                             REPCN, as VIP writes it), ExpansionHunter <STR45>, TRGT sequence alleles with
+                             TRID and MOTIFS (FORMAT MC). Id e.g. 4-3074877-3074933-TR-CAG-45, one per allele
+  → chains/tr.yaml           gnomad_str   gnomAD STR: disease loci, their diseases' repeat-size
+                                          classifications, pathogenic/benign repeat units, gnomAD allele sizes
+                             repeat_loci  STRchive: the same ranges for loci gnomAD lacks (fallback)
+                             trexplorer   TRExplorer: TenK10K, HPRC and All of Us allele sizes for ~4.9M repeats
+  → services/tr_rules.py     class by range at disease loci, by population length elsewhere
+```
+
+ACMG criteria are not used for repeats. At a disease locus the class follows the range the
+count falls in, the way clinical repeat testing reports it (gnomAD STR first, STRchive when
+gnomAD lacks the locus or is down): pathogenic range Pathogenic, intermediate or reduced
+penetrance Uncertain significance, normal Benign. Repeat units match in any rotation and on
+either strand (CAG = CTG); a benign unit (RFC1 AAAAG) is Benign at any length, an unknown one
+Uncertain. Elsewhere the population decides: a length that at least 1% of alleles in TenK10K or
+HPRC reach is Likely benign (no published standard; the analogue of BS1), a rarer one stays
+Uncertain significance, with a note when it is longer than any allele seen. Not evaluated: the
+other allele (recessive loci need both), interruptions, mosaicism and methylation.
+
+TRExplorer has no documented API: `skills/trexplorer.py` sends SQL to the Cloud Function its
+portal uses (BigQuery). The table name changes with each catalog release; when the stored one
+fails it is read again from the portal's source on GitHub. A repeat change written as a plain
+small insertion without TRID still goes through the small-variant path.
 
 ## Run it
 
@@ -103,7 +251,7 @@ the input build and the history; model, skills and keys are under the
 cogwheel at the bottom of the sidebar.
 
 Every finished job is saved on the backend (one JSON file per job in
-`backend/.local/history/`, or `AVI_HISTORY_DIR`) and listed in the sidebar
+`backend/.local/history/`, or `VARIANT_INTERPRETER_HISTORY_DIR`) and listed in the sidebar
 history, newest first, with its gene, protein change and class. Clicking one
 reopens it exactly as it ran, also after a restart, and the Toolbox works on it
 again. `GET /history` lists them and `DELETE /history/{job_id}` removes one.
@@ -129,10 +277,21 @@ most the first 100 variants, three at a time; with more, a warning says only the
 first 100 are used (this app is for in-depth interpretation, not bulk
 prediction). The result is a ranked list, most pathogenic first (by class, then
 ClinGen points). Next to the class, the list shows what decided it under the
-selected rule set: the points for ClinGen points (BA1 when that overrides them),
-or the criteria met for the combining-rule sets, where the class does not follow
-from points. Clicking a variant opens its full result, and the Toolbox
-follows the opened variant. One variant failing does not stop the others.
+selected rule set: the total points for ClinGen points (BA1, stand-alone benign,
+counts as −8, so the total always matches the class), or the criteria met for the
+combining-rule sets, where the class does not follow from points. Clicking a
+variant opens its full result, and the Toolbox follows the opened variant. One
+variant failing does not stop the others. The first 100 are taken in file order whatever
+their type: CNVs, other structural variants and tandem repeats in the same VCF are
+each interpreted on their own path (see the sections above).
+
+VCF records are read quickly: a GRCh38 VCF is taken as the variant caller wrote
+it (multi-allelic records split, alleles trimmed), with no reference lookups,
+since callers already write anchored, left-aligned alleles. A GRCh37/hg19 VCF has
+each REF checked on GRCh37 and is lifted to GRCh38, six records at a time; single
+base substitutions use Ensembl's assembly map (one quick request), other changes
+VariantValidator. Variants typed in the input are always checked against the
+reference and left-aligned.
 
 A job keeps running on the server when you open another one or start a new
 variant: it stays at the top of the history as "Scoring", a note above the
@@ -141,7 +300,7 @@ finishes. `POST /jobs/{job_id}/cancel` stops a job; removing a running job from
 the history cancels it.
 
 - **Score** gives the verdict and what is behind it: the class, an evidence summary, every tool's raw
-  score (REVEL, CADD, AlphaMissense, SpliceAI, SIFT, PolyPhen-2, gnomAD, ClinVar, PubMed) against its
+  score (REVEL, CADD, AlphaMissense, SpliceAI, SIFT, PolyPhen-2, gnomAD, ClinVar, LitVar2) against its
   published threshold and the ACMG criterion it bears on, the criteria the rules applied, a short
   literature summary with each paper's stance, and (collapsed) every step the job took. The evidence summary at the top shows
   which way the evidence points: the applied ACMG criteria as ClinGen points (supporting 1, moderate 2,
@@ -160,7 +319,7 @@ the history cancels it.
 
 Every call to an outside service is logged on one line: service, method, URL, status, time taken,
 retries (with the outcome of each attempt) and the error, if any. Lines go to the backend terminal and to
-`backend/logs/requests.log`, which rotates at 5 MB and keeps three old files (`AVI_LOG_DIR` moves it).
+`backend/logs/requests.log`, which rotates at 5 MB and keeps three old files (`VARIANT_INTERPRETER_LOG_DIR` moves it).
 API keys, tokens and passwords in URLs are written as `***`.
 
 ```
@@ -170,9 +329,34 @@ API keys, tokens and passwords in URLs are written as `***`.
 
 This covers the skills' httpx client, the urllib calls in normalization (VariantValidator, Ensembl, UCSC),
 the LLM requests and the Biohub SDK calls (logged per call, since the SDK makes its own requests).
-The level is set under Request log in Settings, or with `AVI_LOG_LEVEL`, which wins:
+The level is set under Request log in Settings, or with `VARIANT_INTERPRETER_LOG_LEVEL`, which wins:
 `DEBUG` (every call and every retried attempt), `INFO` (every call, the default), `WARNING` (failed or
 retried calls only) or `OFF`.
+
+### Public services: terms of use
+
+Every call to a public service goes through one transport (`backend/skills/_polite.py`) that keeps
+to the services' published terms:
+
+- **User-Agent**: `auto-variant-interpreter/0.1 (…)`, plus `contact: <e-mail>` when a contact
+  e-mail is set under Settings > Public services (or the environment variable
+  `VARIANT_INTERPRETER_CONTACT`; `NCBI_EMAIL` as a fallback). Setting it is recommended: LOVD, NCBI and
+  Ensembl ask for a way to reach you before blocking. Don't put it in `backend/.env`: a library the
+  AlphaGenome skill loads rejects unknown names in that file.
+- **Rate per host**, shared by all skills and jobs in the backend: LOVD 5 per second (its terms),
+  NCBI E-utilities 3 per second (10 with `NCBI_API_KEY`), other NCBI services 3 per second, Ensembl
+  REST 15 per second (55,000 per hour), gnomAD 10 per minute (it answers 429 above that), UCSC 1 per
+  second (its REST API terms), and 5 per second for services that publish no limit (UniProt,
+  EMBL-EBI, ClinGen, Monarch, MaveDB, TRExplorer). A request waits for its slot rather than being sent.
+- **Cached answers**: a public service's answer, found (200) or not found (404), is kept for 4 hours
+  in `backend/.local/http_cache.sqlite` and not asked again meanwhile (LOVD asks this for entries that
+  do not exist). Settings > Public services changes the hours (0 turns it off). Errors are never
+  cached, LLM and keyed model APIs are never cached, and the cache key is a hash, so an API key in a URL
+  is not written to disk.
+- **No web pages**: only documented APIs are used, never a website's HTML.
+
+Environment variables of the app start with `VARIANT_INTERPRETER_`; the older `AVI_` names are still
+read (AVI is AlphaGenome's score, so the app no longer uses that name).
 
 ### Sources and report
 
@@ -197,11 +381,11 @@ can open the app can change Settings and read saved results.
 
 API keys entered in Settings are stored encrypted in `backend/.local/settings.json`, and every saved job in
 `backend/.local/history/` (the variants, genes and results read from a VCF, and the file name) is encrypted
-the same way, with owner-only file permissions. The encryption key is `AVI_SECRET_KEY` (any passphrase) when
+the same way, with owner-only file permissions. The encryption key is `VARIANT_INTERPRETER_SECRET_KEY` (any passphrase) when
 set, else `backend/.local/secret.key`, created on first start with owner-only permissions. Keys and jobs saved
 before encryption are encrypted on the next start; a job that can't be decrypted because the key changed is
 skipped. The uploaded VCF itself is not kept (a large upload passes through a temporary file that is removed after reading). This protects copied or backed-up files; anyone who
-can read both the data and the key file can still read them, so for real protection set `AVI_SECRET_KEY` from
+can read both the data and the key file can still read them, so for real protection set `VARIANT_INTERPRETER_SECRET_KEY` from
 outside the machine's disk (e.g. typed in when starting the backend) and keep `.local/` out of backups you
 share. The request log (`backend/logs/`) holds the URLs of database calls, which include variant positions but
 never keys; set the log level to Off or Warnings if that matters.
@@ -232,17 +416,18 @@ recovered, and structured output is validated and retried.
 Add a module to `backend/skills/` with a `Skill` subclass (see `base.py` and
 `gnomad.py`): a `name`, a `description` the model reads, optional extra
 `parameters`, any `required_secrets`, and an async `run()` that returns
-`Evidence`. It is picked up on restart, shown in Settings with its key fields,
-and becomes available to any agent that lists it under `skills:`. Raw numbers
+`Evidence`. It is picked up on restart and becomes available to any agent that lists it under `skills:`. Raw numbers
 go in `Evidence.scores` (see `skills/base.py`, `Score`) so they appear on the
 Score tab. Set `toolbox = True` to put it in the Toolbox tab instead (see
-below).
+below). Settings lists only optional skills, the ones that need setup first (and the LLM literature summary, which needs a working model)
+(`required_secrets`, `required_packages`, or `data_files` with a `missing_files()`
+check), and shows whether each is active or what it still needs.
 
 Current skills (the Toolbox ones are described below): `ensembl_vep` (gene, HGVS, consequence, predictor scores),
 `gnomad` (population frequency), `clinvar` (existing classifications),
-`pubmed_literature` (NCBI Entrez) and `alphagenome_avi` (AlphaGenome Variant
+`pubmed_literature` (LitVar2, abstracts from NCBI Entrez) and `alphagenome_avi` (AlphaGenome Variant
 Impact score from the AlphaGenome Atlas). `NCBI_API_KEY` and `NCBI_EMAIL` are
-optional and raise NCBI rate limits.
+not needed; set them in `backend/.env` only to raise NCBI rate limits (they are not in Settings).
 
 Three more run before the agents and also appear in the Toolbox. None needs a key.
 
@@ -281,7 +466,7 @@ from there, never stored in code. For each GRCh38 single-nucleotide variant the
 skill asks the Atlas for `AVI_SCORE` and `AVI_SCORE_FEATURE_IMPORTANCE` and
 reports the Phred score (20 = top 1% of all possible SNVs), the raw score, and
 the modality that drives it (splicing, AlphaMissense, expression, ...). Indels
-are skipped because the Atlas only covers SNVs. AVI is listed with the other
+are skipped because the Atlas only covers SNVs. The AlphaGenome AVI score is listed with the other
 scores on the Score tab; it is not calibrated for ACMG, so no rule uses it.
 
 ## Toolbox
@@ -360,7 +545,8 @@ labels by `explain()`; add an entry there when a new tool or score appears.
 - `missense_landscape`: all ClinVar missense variants of the gene (NCBI
   E-utilities) above the axis, coloured by classification, and gnomAD v4
   missense below it, as a Plotly lollipop plot with the UniProt domains on the
-  axis. Counts what is near the residue: the same amino-acid change already
+  axis. It opens on ±25 residues around the variant (buttons switch to ±50, ±100
+  or the whole protein). Counts what is near the residue: the same amino-acid change already
   pathogenic (PS1 context), another pathogenic missense at the residue (PM5),
   pathogenic and benign missense within 10 residues (PM1), and gnomAD missense
   nearby. ClinVar records are paged from NCBI's search history in pages of
@@ -392,5 +578,5 @@ optional structured `output` (see `backend/agents/outputs.py`).
 From `backend/` (offline; HTTP and LLMs are faked):
 
 ```
-python -m unittest tests.test_normalization tests.test_agents_skills tests.test_toolbox tests.test_gene_tools tests.test_acmg_rules
+python -m unittest tests.test_normalization tests.test_agents_skills tests.test_toolbox tests.test_gene_tools tests.test_acmg_rules tests.test_cnv tests.test_decipher_cnv tests.test_population_files tests.test_omim tests.test_sv tests.test_tr
 ```

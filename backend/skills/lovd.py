@@ -12,27 +12,20 @@ the submitter reported and the curator concluded: "Affects function" (+),
 "Probably affects function" (+?), "Effect unknown" (?), "Probably does not affect
 function" (-?), "Does not affect function" (-) and "Not classified" (.).
 
-The clinical classification of each entry (pathogenic, likely pathogenic, VUS,
-likely benign, benign, with the method: ACMG, ENIGMA, curator, ...) lives in the
-custom columns VariantOnGenome/ClinicalClassification and .../Method, which the
-REST API does not return. It is read from LOVD's public variant listing instead,
-the same table the website shows:
+Only this REST API is used, never the website's pages, as LOVD's terms of service ask: one request per
+variant (the fewest that answer the question), at most 5 requests per second, an identifying User-Agent,
+and answers kept for 4 hours, "does not exist" included (skills/_polite.py does the last three for every
+service). The clinical classification of each entry (pathogenic ... benign, with the method) lives in
+custom columns the REST API does not return, so it is not shown here; each entry links to LOVD, where
+it is.
 
-  GET {base}/variants/in_gene?search_geneid="GENE"&search_VariantOnTranscript/DNA="c.{...}"&page_size=1000
-
-Its header cells name each column (data-fieldname) and each row's id starts with
-the entry's vog.id, so the classifications join onto the REST API records. All of
-it is shown next to the classification, like ClinVar's, and not counted.
-
-The genomic position is searched on the instance's own build: the shared LOVD
-runs on hg19 and also reports hg38 positions. So a variant is searched by its
-position on each build known (GRCh37 when the input was lifted from it) and by
-its c. description on the MANE transcript, and every hit is checked against the
+The search is the one request that finds this variant: by genomic position (partial match, so other
+entries at the same position come back too) when the GRCh37 position is known, since the shared LOVD
+runs on hg19; otherwise by the c. description on the MANE transcript. Every hit is checked against the
 variant before it counts as this variant.
 """
 
 import re
-from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -93,65 +86,6 @@ def classification(raw: str, method: Optional[str] = None) -> Optional[Dict[str,
             "note": {"!": "exception, see the entry"}.get(note or "", note), "method": None if method in ("", "-") else method}
 
 
-class _ViewList(HTMLParser):
-    """Rows of an LOVD view list (viewlistTable_...) as {fieldname: text}, with the row id under "_row_id"."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.fields: List[str] = []
-        self.rows: List[Dict[str, str]] = []
-        self._in_table = 0
-        self._row: Optional[Dict[str, str]] = None
-        self._cell: Optional[List[str]] = None
-        self._col = 0
-
-    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
-        a = dict(attrs)
-        if tag == "table" and (a.get("id") or "").startswith("viewlistTable_"):
-            self._in_table += 1
-        elif not self._in_table:
-            return
-        elif tag == "table":
-            self._in_table += 1
-        elif tag == "th" and a.get("data-fieldname"):
-            self.fields.append(a["data-fieldname"] or "")
-        elif tag == "tr" and "data" in (a.get("class") or "").split():
-            self._row = {"_row_id": a.get("id") or "", "_href": a.get("data-href") or ""}
-            self._col = 0
-        elif tag == "td" and self._row is not None:
-            self._cell = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if not self._in_table:
-            return
-        if tag == "table":
-            self._in_table -= 1
-        elif tag == "td" and self._row is not None and self._cell is not None:
-            if self._col < len(self.fields):
-                self._row[self.fields[self._col]] = " ".join("".join(self._cell).split())
-            self._col += 1
-            self._cell = None
-        elif tag == "tr" and self._row is not None:
-            self.rows.append(self._row)
-            self._row = None
-
-    def handle_data(self, data: str) -> None:
-        if self._cell is not None:
-            self._cell.append(data)
-
-
-def parse_view_list(html: str) -> Tuple[List[str], List[Dict[str, str]]]:
-    """(column ids, rows) of the first LOVD view list in the page."""
-    parser = _ViewList()
-    parser.feed(html)
-    return parser.fields, parser.rows
-
-
-def _vog_id(value: Any) -> Optional[int]:
-    m = re.match(r"\s*0*(\d+)", str(value or ""))
-    return int(m.group(1)) if m else None
-
-
 def _effects(values: Any) -> List[str]:
     if isinstance(values, str):
         values = values.split(";")
@@ -209,7 +143,7 @@ def _record(base: str, raw: Dict[str, Any]) -> Dict[str, Any]:
         "times_reported": times,
         "reported": [effect(e) for e in reported],
         "concluded": [effect(e) for e in concluded],
-        "classification": None,  # filled from the view list
+        "classification": None,  # not in the REST API
         "owned_by": raw.get("owned_by") or [],
         "created": raw.get("created_date"),
         "edited": raw.get("edited_date"),
@@ -292,10 +226,13 @@ class Lovd(Skill):
         evidence, errors, searched = [], [], []
         for base in instances():
             try:
-                exact, nearby, known = await self._search(http, base, gene, coords, c)
+                exact, nearby, known, searchable = await self._search(http, base, gene, coords, c)
             except httpx.HTTPError as exc:
                 errors.append(f"{instance_name(base)}: {exc}")
                 continue
+            if not searchable:
+                return self.ok(self.evidence("Not searched in LOVD: no c. description and no GRCh37 position for this variant.",
+                                             {"found": False, "searched": False}))
             searched.append(base)
             evidence.extend(self._evidence(base, gene, exact, nearby, known))
         if not searched:
@@ -334,60 +271,30 @@ class Lovd(Skill):
         return [data] if isinstance(data, dict) else data or []
 
     async def _search(self, http, base, gene, coords, c):
-        seen: Dict[str, Dict[str, Any]] = {}
-        known = True
-        queries = []
-        for build in ("GRCh37", "GRCh38"):  # each instance searches positions on its own build; matches are checked below
-            if build in coords:
-                _, pos, ref, alt = coords[build]
-                start, end, _ = _span(pos, ref, alt)
-                snv = len(ref) == len(alt) == 1
-                queries.append({"search_position": f"g.{start}" if start == end else f"g.{start}_{end}",
-                                "position_match": "exact" if snv else "partial"})
-        if c:
-            queries.append({"search_Variant/DNA": c[1]})
-        for params in dict.fromkeys(tuple(sorted(q.items())) for q in queries):
-            rows = await self._get(http, base, gene, dict(params))
-            if rows is None:
-                known = False
-                break
-            for raw in rows:
-                record = _record(base, raw)
-                seen.setdefault(record["id"] or str(len(seen)), record)
-        exact, nearby = [], []
-        if known and seen:
-            await self._classify(http, base, gene, list(seen.values()), c)
-        for record in seen.values():
+        """One request: the GRCh37 position (also returns other entries there), else the c. description."""
+        if "GRCh37" in coords:
+            _, pos, ref, alt = coords["GRCh37"]
+            start, end, _ = _span(pos, ref, alt)
+            params = {"search_position": f"g.{start}" if start == end else f"g.{start}_{end}", "position_match": "partial"}
+        elif c:
+            params = {"search_Variant/DNA": c[1]}
+        else:
+            return [], [], True, False
+        rows = await self._get(http, base, gene, params)
+        if rows is None:
+            return [], [], False, True
+        exact, nearby, seen = [], [], set()
+        for raw in rows:
+            record = _record(base, raw)
+            if record["id"] and record["id"] in seen:
+                continue
+            seen.add(record["id"])
             match = _match(record, coords, c)
             if match == "exact":
                 exact.append(record)
             elif match == "position":
                 nearby.append(record)
-        return exact, nearby, known
-
-    async def _classify(self, http: httpx.AsyncClient, base: str, gene: str, records: List[Dict[str, Any]],
-                        c: Optional[Tuple[Optional[str], str]]) -> None:
-        """Add each entry's clinical classification from the public view list; left empty when it can't be read."""
-        dnas = list(dict.fromkeys(([c[1]] if c else []) + [d for r in records for d in r["dna"] if d]))[:3]
-        by_id = {_vog_id(r["id"]): r for r in records if _vog_id(r["id"]) is not None}
-        for dna in dnas:
-            try:
-                response = await http.get(f"{base}/variants/in_gene", params={
-                    "search_geneid": f'="{gene}"', "search_VariantOnTranscript/DNA": f'="{dna}"', "page_size": "1000"},
-                    headers={"Accept": "text/html"})
-                if response.status_code != 200:
-                    continue
-                fields, rows = parse_view_list(response.text)
-            except (httpx.HTTPError, ValueError):
-                continue
-            if "VariantOnGenome/ClinicalClassification" not in fields:
-                continue  # this LOVD has no classification column (or hides it)
-            for row in rows:
-                record = by_id.get(_vog_id(row["_row_id"].split(":")[0]))
-                if record is not None and not record.get("classification_read"):
-                    record["classification"] = classification(row.get("VariantOnGenome/ClinicalClassification", ""),
-                                                              row.get("VariantOnGenome/ClinicalClassification/Method"))
-                    record["classification_read"] = True
+        return exact, nearby, True, True
 
     def _evidence(self, base, gene, exact, nearby, known):
         name = instance_name(base)
@@ -397,15 +304,15 @@ class Lovd(Skill):
         if exact:
             reported, concluded, classes = tally(exact, "reported"), tally(exact, "concluded"), tally_classes(exact)
             times = sum(max(1, r["times_reported"]) for r in exact)
-            classes_read = any(r.get("classification_read") for r in exact)
+            classes_read = any(r.get("classification") for r in exact)
             # The clinical classifications decide agreement when there are any; otherwise the concluded effects.
             consensus = _consensus(classes) if classes else _consensus([e for r in exact for e in r["concluded"]])
             text = lambda rows: ", ".join(f"{e['label']} ({e['short']}) ×{e['count']}" for e in rows) or "none"
             class_text = ", ".join(f"{x['label']} ×{x['count']}" + (f" ({', '.join(x['methods'])})" if x["methods"] else "")
-                                   for x in classes) or ("none given" if classes_read else "not available")
+                                   for x in classes)
             summary = (f"{name}: {len(exact)} entr{'y' if len(exact) == 1 else 'ies'}, reported {times} time(s). "
-                       f"Clinical classification: {class_text}. "
-                       f"Concluded effect: {text(concluded)}. Reported effect: {text(reported)}.")
+                       + (f"Clinical classification: {class_text}. " if classes else "")
+                       + f"Concluded effect: {text(concluded)}. Reported effect: {text(reported)}.")
             direction = {"pathogenic": "pathogenic", "benign": "benign"}.get(consensus or "", "neutral")
             scores = [Score(tool="LOVD", name="clinical classification", value=class_text, display=class_text, direction=direction,
                             threshold="classifications submitted to LOVD; shown, not counted")] if classes else []

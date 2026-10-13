@@ -2,7 +2,7 @@
 
 import unittest
 
-from tests.test_agents_skills import BRCA1  # also sets AVI_SETTINGS_PATH
+from tests.test_agents_skills import BRCA1  # also sets VARIANT_INTERPRETER_SETTINGS_PATH
 
 from unittest import mock
 
@@ -178,14 +178,28 @@ class ClinVarRulesTests(unittest.TestCase):
         self.assertEqual(codes(apply_rules(ctx(["missense_variant"]), [self.clinvar(same=[no_stars])])), {})
 
     def test_reviewed_clinvar_call_is_shown_not_counted(self):
-        call = {"classification": "Pathogenic", "review_status": "reviewed by expert panel", "accession": "VCV1", "id": "1"}
+        call = {"classification": "Pathogenic", "review_status": "criteria provided, multiple submitters", "accession": "VCV1", "id": "1"}
         out = apply_rules(ctx(["frameshift_variant"]), [self.clinvar(exact=call), result("gnomad", {"found": False})])
         self.assertEqual(codes(out), {"PM2": "supporting"})  # no PP5
-        self.assertEqual((out["clinvar"]["stars"], out["clinvar"]["agreement"]), (3, "differs"))
-        self.assertIn("ClinVar (3 stars)", out["notes"][0])
+        self.assertEqual((out["clinvar"]["stars"], out["clinvar"]["agreement"], out["classified_by"]), (2, "differs", "rules"))
+        self.assertIn("ClinVar (2 stars)", out["notes"][0])
         single = {**call, "review_status": "criteria provided, single submitter"}
         out = apply_rules(ctx(["frameshift_variant"]), [self.clinvar(exact=single)])
         self.assertIsNone(out["clinvar"]["agreement"])  # one submitter: shown, not judged
+
+    def test_expert_panel_call_is_the_class(self):
+        call = {"classification": "Pathogenic", "review_status": "reviewed by expert panel", "accession": "VCV1", "id": "1"}
+        for fw in ("clingen", "clingen_table5", "acmg2015"):
+            out = apply_rules(ctx(["missense_variant"]), [self.clinvar(exact=call), result("gnomad", {"found": False})], framework=fw)
+            self.assertEqual((out["classification"], out["classified_by"]), ("Pathogenic", "clinvar_expert"))
+            self.assertEqual(out["rules_classification"], "Uncertain significance")
+            self.assertEqual(set(codes(out)), {"PM2"})  # the criteria are still only the rules' own
+            self.assertIn("by a ClinGen expert panel in ClinVar (3 stars)", out["notes"][0])
+            self.assertEqual(out["clinvar"]["agreement"], "same")
+        guideline = {**call, "classification": "Pathogenic/Likely pathogenic", "review_status": "practice guideline"}
+        out = apply_rules(ctx(["missense_variant"]), [self.clinvar(exact=guideline)])
+        self.assertEqual(out["classification"], "Likely pathogenic")
+        self.assertIn("by a practice guideline", out["notes"][0])
 
 
 class FrameworkTests(unittest.TestCase):
@@ -199,3 +213,11 @@ class FrameworkTests(unittest.TestCase):
             "acmg2015": ("moderate", "Likely pathogenic"),
         })
         self.assertEqual(got["acmg2015"]["framework"], "acmg2015")
+
+
+class PointsTotalTests(unittest.TestCase):
+    def test_ba1_counts_as_minus_eight_so_the_total_matches_benign(self):
+        from services.acmg_scorer import classify_points, points
+        self.assertEqual(points([("BA1", "stand_alone")]), -8)
+        self.assertEqual(points([("BA1", "stand_alone"), ("PM2", "supporting")]), -7)
+        self.assertEqual(classify_points([("BA1", "stand_alone"), ("PS3", None), ("PM2", "supporting")]), "Benign")

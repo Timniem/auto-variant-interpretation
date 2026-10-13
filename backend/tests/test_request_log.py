@@ -175,7 +175,7 @@ class RequestLogTests(unittest.TestCase):
         self.assertNotIn("sk-secret", line)
 
     def test_level_from_env_wins(self):
-        with mock.patch.dict(os.environ, {"AVI_LOG_LEVEL": "debug"}):
+        with mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_LOG_LEVEL": "debug"}):
             self.assertEqual(request_log.level_name(), "DEBUG")
 
 

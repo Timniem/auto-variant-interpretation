@@ -106,7 +106,7 @@ def _lovd(calls: List[Dict[str, Any]]) -> str:
         classes = ", ".join(f"{_e(x.get('label'))} ×{int(x.get('count') or 0)}"
                             + (f" ({_e(', '.join(x.get('methods') or []))})" if x.get("methods") else "")
                             for x in call.get("classifications") or [])
-        classes = classes or ("none given" if call.get("classifications_read") else '<span class="muted">not available</span>')
+        classes = classes or '<span class="muted">clinical classification on the LOVD website (not in its API)</span>' 
         effects = ", ".join(f"{_e(x.get('label'))} ({_e(x.get('short'))}) ×{int(x.get('count') or 0)}" for x in call.get("concluded") or [])
 
         def cls(r: Dict[str, Any]) -> str:
@@ -161,13 +161,25 @@ def _framework_panel(fw: str, acmg: Dict[str, Any], active: bool) -> str:
 <section class="panel" data-fw="{_e(fw)}" {'' if active else 'hidden'}>
   <div class="verdict tone-{_tone(acmg.get('classification'))}">
     <span class="cls">{_e(acmg.get('classification') or 'Not classified')}</span>
-    <span class="muted">{_e(FRAMEWORKS.get(fw, fw))}{f' · {points:g} points' if isinstance(points, (int, float)) else ''}</span>
+    <span class="muted">{_e(FRAMEWORKS.get(fw, fw))}{f' · {points:g} points' if isinstance(points, (int, float)) else ''}{
+        f' · expert-panel class in ClinVar; rules alone: {_e(acmg.get("rules_classification"))}' if acmg.get("classified_by") == "clinvar_expert" else ''}</span>
   </div>
   <div class="toolbar"><button type="button" data-toggle>Collapse all</button></div>
   {_criteria(acmg)}
   {f'<h3>Notes</h3><ul class="notes">{notes}</ul>' if notes else ''}
   <p class="muted small">{_e(acmg.get('rationale'))}</p>
 </section>"""
+
+
+def _queries(queries: Iterable[Dict[str, Any]]) -> str:
+    rows = []
+    for q in queries:
+        translation = q.get("translation")
+        expanded = f'<div class="muted small">searched as: {_e(translation)}</div>' if translation and translation != q.get("query") else ""
+        label = "LitVar2 variant" if q.get("source") == "LitVar2" else f"{_e(q.get('source') or 'PubMed')} query"
+        note = f", {_e(q['note'])}" if q.get("note") else ""
+        rows.append(f"<li>{label}: {_link(q.get('link'), q.get('query'))} ({_e(q.get('count'))} papers{note}){expanded}</li>")
+    return f'<ul class="small">{"".join(rows)}</ul>' if rows else ""
 
 
 def _literature(papers: Iterable[Dict[str, Any]]) -> str:
@@ -312,6 +324,7 @@ footer {{ margin-top:40px; font-size:12px; color:var(--muted) }}
 {panels}
 
 <h2>Literature</h2>
+{_queries(result.get('literature_queries') or [])}
 {_literature(result.get('literature') or [])}
 {f'<p>{_e(result.get("literature_summary"))}</p>' if result.get('literature_summary') else ''}
 

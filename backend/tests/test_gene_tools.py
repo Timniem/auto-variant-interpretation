@@ -7,7 +7,7 @@ from unittest import mock
 import httpx
 
 import tests.test_agents_skills as fx
-from tests.test_agents_skills import BRCA1, patched_http, run  # also sets AVI_SETTINGS_PATH
+from tests.test_agents_skills import BRCA1, patched_http, run  # also sets VARIANT_INTERPRETER_SETTINGS_PATH
 
 from normalization.models import NormalizedVariant  # noqa: E402
 from skills import CaseContext, registry  # noqa: E402

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import tests.test_agents_skills  # noqa: F401  (sets AVI_SETTINGS_PATH)
+import tests.test_agents_skills  # noqa: F401  (sets VARIANT_INTERPRETER_SETTINGS_PATH)
 
 import history
 import settings
@@ -22,7 +22,7 @@ class EncryptedKeyTests(unittest.TestCase):
                         mock.patch.object(history, "HISTORY_DIR", d / "history")]
         for p in self.patches:
             p.start()
-        os.environ.pop("AVI_SECRET_KEY", None)
+        os.environ.pop("VARIANT_INTERPRETER_SECRET_KEY", None)
         settings._fernet_cache.clear()
 
     def tearDown(self):
@@ -46,8 +46,8 @@ class EncryptedKeyTests(unittest.TestCase):
         self.assertEqual(settings.encrypt_stored(), 1)
         self.assertNotIn("plain-old", settings.SETTINGS_PATH.read_text())
         self.assertEqual(settings.get_secret("NCBI_API_KEY"), "plain-old")
-        with mock.patch.dict(os.environ, {"AVI_SECRET_KEY": "a different passphrase"}):
-            with self.assertLogs("avi.settings", "WARNING"):
+        with mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_SECRET_KEY": "a different passphrase"}):
+            with self.assertLogs("variant_interpreter.settings", "WARNING"):
                 self.assertIsNone(settings.get_secret("NCBI_API_KEY"))
 
     def test_saved_jobs_are_encrypted_at_rest(self):
@@ -62,8 +62,8 @@ class EncryptedKeyTests(unittest.TestCase):
         self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
         self.assertEqual(history.load("0123456789ab")["results"][0]["annotations"]["gene"], "BRCA1")
         self.assertEqual([e["input"] for e in history.listing()], ["patient7.vcf"])
-        with mock.patch.dict(os.environ, {"AVI_SECRET_KEY": "a different passphrase"}):
-            with self.assertLogs("avi.history", "WARNING"):
+        with mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_SECRET_KEY": "a different passphrase"}):
+            with self.assertLogs("variant_interpreter.history", "WARNING"):
                 self.assertIsNone(history.load("0123456789ab"))
 
     def test_plain_saved_jobs_from_before_are_encrypted(self):

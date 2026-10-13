@@ -5,14 +5,14 @@
 #             ACMG/AMP criteria by fixed rules (services/acmg_rules.py); no model
 #             classifies anything.
 #   agents:   run in order, after the prefetch. Here only one: a short summary of
-#             the PubMed papers found, keeping the PMIDs.
+#             the papers LitVar2 links to the variant, keeping the PMIDs.
 #     llm:     an LLM profile from Settings ("default", "local", ...)
 #     skills:  tools the agent may call (none here: the papers are prefetched)
 #     context: skills whose results go in the agent's prompt (empty = all)
 #     output:  a structured output name from agents/outputs.py, or omit for text.
 name: default
 description: Gather evidence, apply ACMG/AMP criteria by rules, summarise the literature.
-prefetch: [ensembl_vep, gnomad, clinvar, lovd, alphagenome_avi, gene_context, pvs1_helper, mavedb_functional, pubmed_literature]
+prefetch: [ensembl_vep, gnomad, clinvar, lovd, alphagenome_avi, gene_context, omim, pvs1_helper, mavedb_functional, pubmed_literature]
 agents:
   - name: literature
     title: Literature summary
@@ -23,7 +23,7 @@ agents:
     max_steps: 1
     system: |
       You summarise published literature on one germline variant for a clinical geneticist.
-      The PubMed search results are in the prompt. Use only those papers.
+      The papers LitVar2 links to this variant (abstracts from PubMed) are in the prompt. Use only those papers.
       summary: at most two short sentences on what the papers report about this variant
       (or its gene, if none discusses the variant), citing each paper as (PMID 12345).
       For every paper, give its stance on this variant: pathogenic, benign, uncertain, or

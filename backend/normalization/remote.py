@@ -116,7 +116,16 @@ class _Unreachable(Exception):
 
 
 def liftover(chrom: str, pos: int, ref: str, alt: str, source: str, target: str, timeout: float = 60.0) -> List[VcfLike]:
-    """Lift a normalized source-build variant onto the target build."""
+    """Lift a normalized source-build variant onto the target build.
+
+    A single-base substitution goes through Ensembl's assembly map first: one quick
+    coordinate lookup gives the same answer VariantValidator would, much faster.
+    """
+    if len(ref) == 1 and len(alt) == 1:
+        try:
+            return _ensembl_map(chrom, pos, ref, alt, source, target, min(timeout, 20.0))
+        except (_Unreachable, NormalizationError):
+            pass  # VariantValidator below gives the full answer or the proper error
     try:
         # VariantValidator accepts pseudo-VCF input and reports the variant on both builds.
         return _variant_validator(f"{chrom}-{pos}-{ref}-{alt}", source, target, timeout)

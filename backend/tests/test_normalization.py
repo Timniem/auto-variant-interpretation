@@ -188,6 +188,15 @@ class RemoteResultsAreNormalizedLocally(unittest.TestCase):
             v = normalize("NM_000000.1:c.10_12del", reference=self.REF)[0]
         self.assertEqual(v.variant_id, "1-5-TCAG-T")
 
+    def test_transcript_hgvs_with_protein_change(self):
+        # ClinVar-style input: the gene in parentheses and the protein change after it; only the c. change is mapped.
+        for text in ("NM_000000.1(GENE):c.10_12del (p.Gln4del)", "NM_000000.1:c.10_12del p.(Gln4del)",
+                     "NM_000000.1:c.10_12del [p.Q4del]", "NM_000000.1:c.10_12del(p.?)"):
+            with mock.patch.object(remote, "resolve_transcript_hgvs", return_value=[VcfLike("1", 11, "GCAG", "G")]) as m:
+                v = normalize(text, reference=self.REF)[0]
+            self.assertEqual(v.variant_id, "1-5-TCAG-T", text)
+            self.assertNotIn("p.", m.call_args.args[0], text)
+
     def test_ensembl_mapping_parser(self):
         payload = {"mappings": [
             {"assembly_name": "GRCh38", "seq_region_name": "1", "start": 6, "end": 6, "strand": 1, "allele_string": "C/A/G"},
@@ -285,9 +294,44 @@ class LiftoverTests(unittest.TestCase):
         self.assertEqual(result, [VcfLike("1", 10, "C", "T")])
 
     def test_ensembl_map_fallback(self):
-        mapped = {"mappings": [{"mapped": {"seq_region_name": "1", "start": 10, "end": 10, "strand": 1}}]}
+        mapped = {"mappings": [{"mapped": {"seq_region_name": "1", "start": 10, "end": 11, "strand": 1}}]}
         with mock.patch.object(remote, "_get_json", side_effect=[OSError("down"), mapped]):
+            self.assertEqual(remote.liftover("1", 6, "CA", "TG", "GRCh37", "GRCh38"), [VcfLike("1", 10, "CA", "TG")])
+
+    def test_snv_lifted_by_ensembl_map_first(self):
+        mapped = {"mappings": [{"mapped": {"seq_region_name": "1", "start": 10, "end": 10, "strand": 1}}]}
+        with mock.patch.object(remote, "_get_json", return_value=mapped) as get:
             self.assertEqual(remote.liftover("1", 6, "C", "T", "GRCh37", "GRCh38"), [VcfLike("1", 10, "C", "T")])
+        get.assert_called_once()
+        self.assertIn("/map/human/GRCh37/", get.call_args[0][0])
+
+
+class TrustedVcfTests(unittest.TestCase):
+    """GRCh38 VCF records are split and trimmed only, with no reference lookups."""
+
+    class NoReference:
+        build = "GRCh38"
+
+        def fetch(self, *args):
+            raise AssertionError("the reference should not be read")
+
+    def test_grch38_record_needs_no_reference(self):
+        vs = normalize("chr17\t43045712\t.\tGA\tAA,G", build="GRCh38", reference=self.NoReference(), trust_vcf=True)
+        self.assertEqual([v.variant_id for v in vs], ["17-43045712-G-A", "17-43045712-GA-G"])
+        self.assertTrue(all(v.warnings == [] and v.ref_matches_genome is None for v in vs))
+
+    def test_other_inputs_still_use_the_reference(self):
+        v = one("toy-3-A-G", trust_vcf=True)
+        self.assertTrue(v.ref_matches_genome)
+
+    def test_grch37_record_is_still_checked_and_lifted(self):
+        lift = LiftoverTests
+        with mock.patch.object(remote, "liftover", return_value=[VcfLike("1", 10, "C", "T")]):
+            v = normalize("1\t6\t.\tC\tT", build="GRCh37", reference=self.NoReference(), source_reference=lift.GRCH37,
+                          trust_vcf=True)[0]
+        self.assertEqual((v.variant_id, v.lifted_from), ("1-10-C-T", "GRCh37:1-6-C-T"))
+        with self.assertRaises(NormalizationError):  # REF G is wrong on GRCh37
+            normalize("1\t6\t.\tG\tT", build="GRCh37", reference=self.NoReference(), source_reference=lift.GRCH37, trust_vcf=True)
 
 
 class LeftAlignmentProperty(unittest.TestCase):

@@ -8,7 +8,7 @@ import { CasePanel, SettingsDialog } from "./Settings";
 import { HistoryPanel, title as entryTitle } from "./History";
 import { Dots } from "./Dots";
 import { Dismissible } from "./Dismissible";
-import { ScoreView, statusLine } from "./Results";
+import { LongText, ScoreView, statusLine } from "./Results";
 import { ToolboxView } from "./Toolbox";
 import { api, MAX_VCF_VARIANTS, RULE_SETS, type HistoryEntry, type JobEvent, type NormalizedVariant, type RuleSet, type VariantResult } from "./api";
 
@@ -353,7 +353,7 @@ export default function App() {
                   if (e.key === "Enter") handleRun();
                 }}
                 aria-label="Variant"
-                placeholder="17-43045712-G-A, NM_007294.4:c.68_69del or rs80357906"
+                placeholder="17-43045712-G-A, NM_007294.4:c.68_69del, rs80357906 or a CNV: chr22:18912231-21465672 del"
                 className="w-full rounded-lg bg-background border outline-none px-4 py-3 pr-20"
               />
               {/* VCF upload: a ranked list of up to MAX_VCF_VARIANTS variants */}
@@ -411,7 +411,7 @@ export default function App() {
             <div className="mx-auto mt-4 w-full max-w-3xl space-y-4">
               {(error || statusLine(events, running)) && (
                 <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" role="status">
-                  {error ? <Dismissible key={error} className="text-destructive">{error}</Dismissible> : <span>{statusLine(events, running)}{running && <Dots />}</span>}
+                  {error ? <Dismissible key={error} className="text-destructive"><LongText text={error} /></Dismissible> : <span><LongText text={statusLine(events, running)} max={160} />{running && <Dots />}</span>}
                   {running && jobId && !error && (
                     <Button variant="ghost" size="sm" className="h-7 px-2"
                       onClick={() => cancelJob(jobId)}>

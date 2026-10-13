@@ -5,7 +5,7 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .core import normalize
+from .sv import normalize_any
 from .models import NormalizationError
 
 router = APIRouter(prefix="/variants", tags=["normalization"])
@@ -28,12 +28,16 @@ class NormalizedOut(BaseModel):
     ref_matches_genome: Optional[bool]
     left_aligned: bool
     warnings: List[str]
+    # CNVs only (normalization/sv.py): last affected base, DEL or DUP, copy number
+    end: Optional[int] = None
+    sv_type: Optional[str] = None
+    copy_number: Optional[int] = None
 
 
 @router.post("/normalize", response_model=List[NormalizedOut])
 def normalize_endpoint(payload: NormalizeRequest) -> List[NormalizedOut]:
     try:
-        variants = normalize(payload.variant, build=payload.build)
+        variants = normalize_any(payload.variant, build=payload.build)
     except NormalizationError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     return [NormalizedOut(variant_id=v.variant_id, **v.model_dump(exclude={"input"})) for v in variants]

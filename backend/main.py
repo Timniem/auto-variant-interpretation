@@ -15,6 +15,7 @@ import jobs
 import request_log
 import settings
 from agents.chain import list_chains
+from agents.llm import profile_problem
 from normalization.api import router as normalization_router
 from skills import registry
 
@@ -50,9 +51,16 @@ def get_chains() -> List[Dict[str, str]]:
     return list_chains()
 
 
+def _settings_view() -> Dict[str, Any]:
+    """Settings for the browser, plus why each LLM profile cannot be used (None when it can)."""
+    view = settings.public_view()
+    view["llm_status"] = {name: profile_problem(settings.llm_profile(name)) for name in view["llm_profiles"]}
+    return view
+
+
 @app.get("/settings")
 def get_settings() -> Dict[str, Any]:
-    return settings.public_view()
+    return _settings_view()
 
 
 class SettingsUpdate(BaseModel):
@@ -60,6 +68,8 @@ class SettingsUpdate(BaseModel):
     secrets: Dict[str, str] = {}
     max_vcf_variants_for_agents: int | None = None
     log_level: Literal["DEBUG", "INFO", "WARNING", "OFF"] | None = None
+    contact_email: str | None = None
+    http_cache_hours: float | None = None
 
 
 @app.put("/settings")
@@ -69,4 +79,4 @@ def put_settings(update: SettingsUpdate) -> Dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     request_log.configure()
-    return settings.public_view()
+    return _settings_view()

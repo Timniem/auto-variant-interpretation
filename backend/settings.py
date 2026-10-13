@@ -3,7 +3,7 @@
 Values are read from environment variables (and a backend/.env file) first,
 then from backend/.local/settings.json, which the Settings panel writes.
 That file is git-ignored, and the API keys in it are encrypted (Fernet,
-AES-128-CBC with HMAC-SHA256). The encryption key comes from AVI_SECRET_KEY
+AES-128-CBC with HMAC-SHA256). The encryption key comes from VARIANT_INTERPRETER_SECRET_KEY
 when set (any passphrase), else from backend/.local/secret.key, created on
 first use and readable only by its owner. Keep that key out of backups of the
 settings file: with both, the API keys can be read.
@@ -20,11 +20,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
+from appenv import env
 
 BACKEND_DIR = Path(__file__).resolve().parent
 load_dotenv(BACKEND_DIR / ".env")
 
-SETTINGS_PATH = Path(os.environ.get("AVI_SETTINGS_PATH", BACKEND_DIR / ".local" / "settings.json"))
+SETTINGS_PATH = Path(env("SETTINGS_PATH", BACKEND_DIR / ".local" / "settings.json"))
 
 # An LLM profile says how to reach one model. Agents pick a profile by name.
 #   provider: "anthropic" (Messages API) or "openai" (Chat Completions; also
@@ -49,7 +50,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     },
     "secrets": {},
     "max_vcf_variants_for_agents": 5,
-    "log_level": "INFO",  # request log: DEBUG, INFO, WARNING or OFF (AVI_LOG_LEVEL overrides)
+    "contact_email": "",  # sent in the User-Agent to public services (skills/_polite.py)
+    "http_cache_hours": 4,  # how long a public service's answer is reused (0: off)
+    "log_level": "INFO",  # request log: DEBUG, INFO, WARNING or OFF (VARIANT_INTERPRETER_LOG_LEVEL overrides)
 }
 
 # Environment overrides for the default profile, handy for quick switching:
@@ -59,15 +62,15 @@ _ENV_PROFILE_KEYS = {"LLM_PROVIDER": "provider", "LLM_MODEL": "model", "LLM_BASE
 _lock = threading.Lock()
 ENCRYPTED = "enc:v1:"  # prefix of an encrypted secret in the settings file
 KEY_PATH = SETTINGS_PATH.parent / "secret.key"
-log = logging.getLogger("avi.settings")
+log = logging.getLogger("variant_interpreter.settings")
 _fernet_cache: Dict[str, Any] = {}
 
 
 def _fernet() -> Any:
-    """The cipher for stored secrets: from AVI_SECRET_KEY, else the key file (created once, mode 600)."""
+    """The cipher for stored secrets: from VARIANT_INTERPRETER_SECRET_KEY, else the key file (created once, mode 600)."""
     from cryptography.fernet import Fernet
 
-    passphrase = os.environ.get("AVI_SECRET_KEY")
+    passphrase = env("SECRET_KEY")
     if passphrase:
         key = base64.urlsafe_b64encode(hashlib.sha256(passphrase.encode()).digest())
     else:
@@ -96,7 +99,7 @@ def decrypt(value: str) -> Optional[str]:
     try:
         return _fernet().decrypt(value[len(ENCRYPTED):].encode()).decode()
     except InvalidToken:
-        log.warning("a stored API key cannot be decrypted (AVI_SECRET_KEY or secret.key changed); enter it again")
+        log.warning("a stored API key cannot be decrypted (VARIANT_INTERPRETER_SECRET_KEY or secret.key changed); enter it again")
         return None
 
 
@@ -125,7 +128,7 @@ def load() -> Dict[str, Any]:
     for profile_name, profile in stored.get("llm_profiles", {}).items():
         data["llm_profiles"].setdefault(profile_name, {}).update(profile)
     data["secrets"].update({k: v for k, v in ((k, decrypt(v)) for k, v in stored.get("secrets", {}).items()) if v})
-    for key in ("max_vcf_variants_for_agents", "log_level"):
+    for key in ("max_vcf_variants_for_agents", "log_level", "contact_email", "http_cache_hours"):
         if key in stored:
             data[key] = stored[key]
 
@@ -156,6 +159,10 @@ def save(update: Dict[str, Any]) -> None:
             stored["max_vcf_variants_for_agents"] = int(update["max_vcf_variants_for_agents"])
         if update.get("log_level"):
             stored["log_level"] = str(update["log_level"]).upper()
+        if "contact_email" in update:
+            stored["contact_email"] = str(update["contact_email"] or "").strip()
+        if "http_cache_hours" in update:
+            stored["http_cache_hours"] = max(0.0, float(update["http_cache_hours"]))
         _write_file(stored)
 
 
@@ -195,5 +202,7 @@ def public_view() -> Dict[str, Any]:
         "secrets": {name: bool(get_secret(name)) for name in sorted(names)},
         "max_vcf_variants_for_agents": data["max_vcf_variants_for_agents"],
         "log_level": data["log_level"],
-        "log_level_env": os.environ.get("AVI_LOG_LEVEL") or None,
+        "log_level_env": env("LOG_LEVEL") or None,
+        "contact_email": data["contact_email"],
+        "http_cache_hours": data["http_cache_hours"],
     }

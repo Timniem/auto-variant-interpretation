@@ -215,6 +215,21 @@ def _agreement(ours: str, clinvar: Dict[str, Any]) -> Optional[str]:
     return "same_direction" if _direction(ours) == theirs else "differs"
 
 
+FIVE_TIER = ["Pathogenic", "Likely pathogenic", "Uncertain significance", "Likely benign", "Benign"]
+
+
+def expert_class(clinvar: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The five-tier class of a ClinGen expert panel (3 stars) or practice guideline (4 stars) ClinVar call, else None.
+    "Pathogenic/Likely pathogenic" reads as the weaker of the two."""
+    if not clinvar or clinvar.get("stars", 0) < 3:
+        return None
+    raw = (clinvar.get("classification") or "").lower()
+    if "conflicting" in raw:
+        return None
+    named = [c for c in FIVE_TIER if any(part.strip() == c.lower() for part in raw.replace(",", "/").split("/"))]
+    return min(named, key=lambda c: abs(FIVE_TIER.index(c) - 2)) if named else None
+
+
 def _pmids(papers: List[Dict[str, Any]]) -> str:
     return ", ".join(f"PMID {p['pmid']}" for p in papers)
 
@@ -443,6 +458,8 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
 
     # ClinVar's own classification of this variant is shown next to ours, not counted: ClinGen SVI retired
     # PP5/BP6 (Biesecker 2018) because the submitters' evidence should be counted itself, not their verdict.
+    # The one exception: a ClinGen expert panel (3 stars) or practice guideline (4 stars) has already
+    # classified the variant with the full evidence, so its class is the class; the rules' own result is kept.
     exact = next((d for d in clinvar if d.get("match") == "exact"), None)
     clinvar_call = None
     if exact:
@@ -453,9 +470,17 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
 
     pairs = [(c["code"], c["strength"]) for c in met]
     classification = classify_points(pairs) if framework == "clingen" else classify(pairs)
+    rules_classification, classified_by = classification, "rules"
+    expert = expert_class(clinvar_call)
+    if expert:
+        panel = "a practice guideline" if clinvar_call["stars"] >= 4 else "a ClinGen expert panel"
+        classified_by = "clinvar_expert"
+        notes.insert(0, f"Classified as {expert} by {panel} in ClinVar ({clinvar_call['stars']} stars), so that is the class "
+                        f"given; the criteria below alone give {rules_classification}.")
+        classification = expert
     if clinvar_call:
         clinvar_call["agreement"] = _agreement(classification, clinvar_call)
-        if clinvar_call["agreement"] == "differs":
+        if clinvar_call["agreement"] == "differs" and not expert:
             notes.insert(0, f"ClinVar ({clinvar_call['stars']} stars) classifies this variant as "
                             f"{clinvar_call['classification']}; these rules give {classification}. The submitters "
                             "likely had evidence the rules cannot see (case data, functional studies, segregation): "
@@ -467,6 +492,8 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
     return {
         "criteria": met,
         "classification": classification,
+        "classified_by": classified_by,  # "rules", or "clinvar_expert" (3-4 star ClinVar call adopted)
+        "rules_classification": rules_classification,
         "framework": framework,
         "points": points(pairs),
         "table5": classify(pairs),

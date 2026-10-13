@@ -72,7 +72,7 @@ def classify(criteria: Iterable[Tuple[str, Optional[str]]]) -> str:
     return pathogenic or benign or VUS
 
 
-POINTS = {"supporting": 1, "moderate": 2, "strong": 4, "very_strong": 8}
+POINTS = {"supporting": 1, "moderate": 2, "strong": 4, "very_strong": 8, "stand_alone": 8}  # BA1 as -8 so the total matches its Benign
 
 
 def points(criteria: Iterable[Tuple[str, Optional[str]]]) -> int:
