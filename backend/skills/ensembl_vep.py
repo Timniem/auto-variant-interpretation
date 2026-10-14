@@ -1,5 +1,6 @@
 """Gene, transcript and consequence via the Ensembl VEP REST API."""
 
+import asyncio
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -12,6 +13,24 @@ VEP_URL = "https://rest.ensembl.org/vep/homo_sapiens/region"
 # them, the request is repeated without, so the basic annotation still works.
 PLUGINS = {"CADD": 1, "REVEL": 1, "SpliceAI": 1, "AlphaMissense": 1}
 GRCH37_VEP_URL = "https://grch37.rest.ensembl.org/vep/homo_sapiens/region"
+# The plugins make VEP slow, and Ensembl answers 500 now and then when one of them times out on its side:
+# such a request is tried once more after a pause, then without the plugins.
+SERVER_ERRORS = {500, 502, 503, 504}
+PLUGIN_RETRY_PAUSE = 3.0
+
+
+def vep_input(v: Any) -> str:
+    """The variant as a VEP default-format line; VEP echoes it back as "input"."""
+    return f"{v.chrom} {v.pos} . {v.ref} {v.alt} . . ."
+
+
+def request_body() -> Dict[str, Any]:
+    return {"mane": 1, "canonical": 1, "hgvs": 1, "symbol": 1, "numbers": 1, "protein": 1, "uniprot": 1}
+
+
+def _plugins_note(status: int) -> str:
+    return (f"Ensembl VEP failed with its predictor plugins (HTTP {status}), so CADD, REVEL, SpliceAI and "
+            "AlphaMissense are missing this time; rerun the tool to try again")
 
 
 TRANSCRIPT_BASIS = {"mane_select": "MANE Select", "canonical": "Ensembl canonical"}
@@ -46,27 +65,37 @@ class EnsemblVep(Skill):
         "and known rsIDs. Use first when the gene or consequence is unknown."
     )
     prefetchable = True
+    timeout = 120.0  # VEP with the predictor plugins can take a minute when Ensembl is busy
 
     async def data_version(self, ctx: CaseContext, http: httpx.AsyncClient) -> Optional[str]:
         return await ensembl_release(http, ctx.variant.build)
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         v = ctx.variant
+        preloaded = ctx.preloaded.pop(self.name, None)  # asked for with the rest of the VCF (skills/_batch.py)
+        if preloaded:
+            status = preloaded.get("plugins_status")
+            return self._result(ctx, [preloaded["row"]], _plugins_note(status) if status else None)
         url = GRCH37_VEP_URL if v.build == "GRCh37" else VEP_URL
-        body = {
-            "variants": [f"{v.chrom} {v.pos} . {v.ref} {v.alt} . . ."],
-            "mane": 1, "canonical": 1, "hgvs": 1, "symbol": 1, "numbers": 1, "protein": 1, "uniprot": 1,
-        }
+        body = {"variants": [vep_input(v)], **request_body()}
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        response = None
+        response, plugins_note = None, None
         if v.build == "GRCh38":
             response = await http.post(url, json={**body, **PLUGINS}, headers=headers)
-            if response.status_code == 400:
+            if response.status_code in SERVER_ERRORS:
+                await asyncio.sleep(PLUGIN_RETRY_PAUSE)
+                response = await http.post(url, json={**body, **PLUGINS}, headers=headers)
+            if response.status_code == 400 or response.status_code in SERVER_ERRORS:
+                if response.status_code != 400:
+                    plugins_note = _plugins_note(response.status_code)
                 response = None
         if response is None:
             response = await http.post(url, json=body, headers=headers)
         response.raise_for_status()
-        results = response.json()
+        return self._result(ctx, response.json(), plugins_note)
+
+    def _result(self, ctx: CaseContext, results: List[Dict[str, Any]], plugins_note: Optional[str]) -> SkillResult:
+        v = ctx.variant
         if not results:
             raise SkillError("VEP returned no annotation")
         r = results[0]
@@ -115,6 +144,9 @@ class EnsemblVep(Skill):
         scores = predictor_scores(tc)
         if scores:
             summary += ". Predictors: " + "; ".join(f"{sc.tool} {sc.display}" for sc in scores)
+        if plugins_note:
+            summary += ". " + plugins_note
+            data["plugins_missing"] = True
         return self.ok(self.evidence(summary, data, links, scores))
 
 

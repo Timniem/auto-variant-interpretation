@@ -3,6 +3,11 @@
 Prototype of a variant interpretation suite built from pluggable skills. ACMG
 criteria are applied by fixed rules; an LLM only summarises the literature.
 
+**For academic, non-commercial use only.** Many of the services and data sets it uses (see the info
+button in the app, or [Public services: terms of use](#public-services-terms-of-use)) are free for
+academic research only; commercial use needs a licence from each of them. It is a research prototype,
+not a medical device.
+
 ```
 input (variant text)
   → normalization (core, always on)      backend/normalization/
@@ -335,6 +340,10 @@ retried calls only) or `OFF`.
 
 ### Public services: terms of use
 
+The info button next to the theme button lists every outside service, what is sent to it and what
+it is used for, with a disclaimer that variant data goes to these services under their own terms
+(`frontend/src/About.tsx`; keep it in line when a skill calls a new service).
+
 Every call to a public service goes through one transport (`backend/skills/_polite.py`) that keeps
 to the services' published terms:
 
@@ -354,6 +363,17 @@ to the services' published terms:
   cached, LLM and keyed model APIs are never cached, and the cache key is a hash, so an API key in a URL
   is not written to disk.
 - **No web pages**: only documented APIs are used, never a website's HTML.
+- **VCFs in batches**: before a VCF's variants are interpreted one by one, Ensembl VEP is asked about
+  all of them in POST requests of 50 variants (`backend/skills/_batch.py`; Ensembl takes up to 200,
+  but with the predictor plugins smaller requests answer in time) and gnomAD in one GraphQL request
+  per 20 variants (aliased queries; gnomAD refuses more than 25). Each variant's answer is then used
+  by its own VEP and gnomAD step instead of a call per variant; a batch that fails falls back to one
+  call per variant. ClinVar and LOVD stay per variant: ClinVar is searched by each variant's own names
+  and position window, and LOVD's API takes one search per request.
+- **Ensembl VEP** gets up to 2 minutes. When it answers a server error (HTTP 500-504, usually one of
+  the predictor plugins timing out on Ensembl's side), the request is tried once more after 3
+  seconds, then without the plugins, so the gene, transcript and consequence still come through and
+  the card says CADD, REVEL, SpliceAI and AlphaMissense are missing (rerun the tool for them).
 
 Environment variables of the app start with `VARIANT_INTERPRETER_`; the older `AVI_` names are still
 read (AVI is AlphaGenome's score, so the app no longer uses that name).
@@ -372,6 +392,26 @@ gnomAD v4.1. A release that could not be looked up shows as "not reported".
 literature, the predictor scores and a filterable table of all sources. **Print / PDF** opens the browser's print
 dialog with print styles, so you can save it as a PDF. **Sources CSV** and **Result JSON** download the data.
 Results scored before this change have no sources until they are rescored.
+
+### Annotated VCF
+
+**Annotated VCF** (above the variant list of a VCF job; not offered for single variants) downloads
+`GET /jobs/{id}/annotated.vcf` (`?rule_set=` picks the rule set, as for the report). It is your VCF with
+its header and records unchanged, and these INFO fields added and declared in the header
+(`services/annotated_vcf.py`):
+
+- `VI_ACMG_CLASS`, `VI_ACMG_CRITERIA` (e.g. `PM2_supporting|PP3_strong`), `VI_ACMG_POINTS`, and
+  `VI_ACMG_RULES_CLASS` / `VI_ACMG_CLASSIFIED_BY` (they differ when a ClinVar expert panel class was adopted).
+- `VI_VARIANT` (the GRCh38 variant that was interpreted, after liftover), `VI_GENE`, `VI_HGVSC`, `VI_HGVSP`,
+  `VI_CONSEQUENCE`, and `VI_FAILED_TOOLS`.
+- One field per score the tools returned, named after the tool and score, e.g. `VI_REVEL_missense_score`,
+  `VI_CADD_PHRED`, `VI_gnomAD_v4_allele_frequency`, `VI_SpliceAI_max_delta_score`. Its type is Integer, Float or
+  String depending on the values, and its description gives the threshold the tool was read against.
+
+All fields are `Number=A`: one value per ALT allele, `.` for an allele with no result (or a `*` allele). Spaces in
+text become `_`, and `;`, `=`, `,` and `%` are percent-encoded. Fields from an earlier run (`VI_*`) are replaced.
+Only the records that were read are written (up to the 100-variant cap). VCF jobs saved before this change
+did not keep their records, so they get a GRCh38 VCF of their interpreted variants instead.
 
 ### Local use and data security
 
@@ -499,7 +539,9 @@ labels by `explain()`; add an entry there when a new tool or score appears.
   superposed, with CA RMSD (whole window and within 5 residues) and pLDDT per
   residue. Both are drawn with py3Dmol (`structure_view()` in
   `skills/protein_structure.py` returns the view, so the same picture works in
-  a notebook with `.show()`); the page loads 3Dmol.js from jsDelivr. With
+  a notebook with `.show()`); the page loads 3Dmol.js from jsDelivr. The
+  viewer follows the app's light/dark theme, also when you switch it while a
+  structure is open (the rotation is kept). With
   `BIOHUB_API_KEY` set and `esm` installed the folds come from ESMFold2 (fast)
   on the Biohub Platform; otherwise from the public ESM Atlas ESMFold API.
   `ESMFOLD_URL` (Settings), a server that takes a sequence and returns a PDB,

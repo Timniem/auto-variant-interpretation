@@ -300,6 +300,10 @@ const json = (body: unknown): RequestInit => ({
 export const reportUrl = (jobId: string, variantId: string, ruleSet?: string) =>
   `${BASE}/jobs/${jobId}/variants/${encodeURIComponent(variantId)}/report${ruleSet ? `?rule_set=${ruleSet}` : ''}`
 
+// The job's VCF with the scores and the predicted class added as INFO fields.
+export const annotatedVcfUrl = (jobId: string, ruleSet?: string) =>
+  `${BASE}/jobs/${jobId}/annotated.vcf${ruleSet ? `?rule_set=${ruleSet}` : ''}`
+
 export const api = {
   normalize: (variant: string, build?: string) =>
     request<NormalizedVariant[]>('/variants/normalize', json({ variant, build: build || null })),

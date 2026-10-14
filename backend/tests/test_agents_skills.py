@@ -389,6 +389,25 @@ class SkillTests(unittest.TestCase):
             REJECT_PLUGINS = False
         self.assertTrue(result.ok, result.error)
 
+    def test_vep_server_error_tries_again_then_without_plugins(self):
+        from skills import _retry
+        calls, real = [], fake_http
+
+        def busy(request):
+            if "rest.ensembl.org/vep" in str(request.url):
+                with_plugins = b"CADD" in request.content
+                calls.append(with_plugins)
+                if with_plugins:
+                    return httpx.Response(500, json={"error": "plugin timeout"})
+            return real(request)
+
+        with patched_http(), mock.patch.object(sys.modules[__name__], "fake_http", busy), mock.patch.object(_retry, "DELAYS", (0, 0)):
+            result = run(registry.run("ensembl_vep", CaseContext(variant=BRCA1)))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(calls, [True, True, False])  # twice with the plugins, then without
+        self.assertIn("HTTP 500", result.evidence[0].summary)
+        self.assertTrue(result.evidence[0].data["plugins_missing"])
+
     def test_gnomad_found_and_absent(self):
         with patched_http():
             found = run(registry.run("gnomad", self.ctx))
@@ -647,8 +666,11 @@ class JobsApiTests(unittest.TestCase):
         vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\n" + "".join(rows)
         for build in ("GRCh38", "GRCh37"):  # GRCh37 records are normalized several at a time; the bookkeeping is the same
             with self.subTest(build=build):
+                async def no_batch(cases):
+                    return None
+
                 with mock.patch.object(jobs, "normalize", normalize), mock.patch.object(jobs, "run_chain", fake_chain), \
-                        TestClient(main.app) as client:
+                        mock.patch.object(jobs._batch, "preload", no_batch), TestClient(main.app) as client:
                     job_id = client.post("/jobs/vcf", files={"file": ("cohort.vcf", vcf)}, data={"build": build}).json()["job_id"]
                     for _ in range(200):
                         job = client.get(f"/jobs/{job_id}").json()
@@ -778,6 +800,9 @@ class AlphaGenomeAviTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ALPHAGENOME_API_KEY": ""}):
             self.assertFalse(registry.is_available("alphagenome_avi"))
         indel = BRCA1.model_copy(update={"ref": "GA", "alt": "G"})
+        avi = registry.get("alphagenome_avi")
+        self.assertEqual(registry.not_applicable(avi, CaseContext(variant=indel)), "Only for single-nucleotide variants")
+        self.assertIsNone(registry.not_applicable(avi, CaseContext(variant=BRCA1)))
         with mock.patch.dict(os.environ, {"ALPHAGENOME_API_KEY": "k"}):
             result = run(registry.run("alphagenome_avi", CaseContext(variant=indel)))
         self.assertFalse(result.ok)

@@ -3,7 +3,7 @@
 import { FileText, X } from 'lucide-react'
 import type { HistoryEntry, RuleSet } from './api'
 import { Dots } from './Dots'
-import { shortSeq } from './utils'
+import { DATE_LOCALE, shortSeq } from './utils'
 
 const DOT: Record<string, string> = {
   Pathogenic: 'bg-red-600',
@@ -25,8 +25,8 @@ function when(seconds: number): string {
   const d = new Date(seconds * 1000)
   const today = new Date()
   return d.toDateString() === today.toDateString()
-    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleDateString([], { day: 'numeric', month: 'short' })
+    ? d.toLocaleTimeString(DATE_LOCALE, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString(DATE_LOCALE, { day: 'numeric', month: 'short' })
 }
 
 export function title(e: HistoryEntry): string {

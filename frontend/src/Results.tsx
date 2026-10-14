@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from 'react'
-import { FileText } from 'lucide-react'
+import { FileDown, FileText } from 'lucide-react'
 import { Markdown } from './Markdown'
 import { Button } from './ui/button'
 import { Dismissible } from './Dismissible'
-import { shortSeq } from './utils'
+import { DATE_LOCALE, shortSeq } from './utils'
 import { CollapseGroup, CollapsibleSection } from './Collapsible'
 import { Dots } from './Dots'
 import { InfoTip, Term } from './Explain'
@@ -11,7 +11,7 @@ import { CnvSummary, fmtPoints } from './Cnv'
 import { RepeatSummaryCard } from './Repeat'
 import { GenomeLinks } from './GenomeLinks'
 import { explain } from './glossary'
-import { reportUrl } from './api'
+import { annotatedVcfUrl, reportUrl } from './api'
 import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, LiteratureQuery, NormalizedVariant, Score, VariantResult } from './api'
 
 const CLASS_STYLE: Record<string, string> = {
@@ -162,6 +162,16 @@ function TranscriptLine({ ann }: { ann: VariantResult['annotations'] }) {
   )
 }
 
+// The job's VCF back, with each variant's scores and class as INFO fields (backend services/annotated_vcf.py).
+function VcfLink({ href }: { href: string }) {
+  return (
+    <a href={href} download className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+      title="The VCF with every tool's score, the criteria met and the predicted class added as INFO fields (VI_…), declared in the header">
+      <FileDown className="h-3.5 w-3.5" /> Annotated VCF
+    </a>
+  )
+}
+
 // The class badge is always top right; the variant text wraps in the column beside it.
 function ResultHeader({ r, report }: { r: VariantResult; report?: string }) {
   return (
@@ -239,7 +249,7 @@ function LovdLine({ c }: { c: LovdCall }) {
 const when = (iso?: string | null) => {
   if (!iso) return ''
   const d = new Date(iso)
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(DATE_LOCALE, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
 // The records a criterion rests on; hover shows the data release and when it was accessed.
@@ -249,7 +259,7 @@ function SourceLinks({ sources }: { sources: CriterionSource[] }) {
       {sources.map((s, i) => {
         const meta = [s.version, s.accessed && `accessed ${when(s.accessed)}`].filter(Boolean).join(' · ')
         const tip = [s.title, meta].filter(Boolean).join('\n')
-        const day = s.accessed ? new Date(s.accessed).toLocaleDateString(undefined, { dateStyle: 'medium' }) : ''
+        const day = s.accessed ? new Date(s.accessed).toLocaleDateString(DATE_LOCALE, { dateStyle: 'medium' }) : ''
         return (
           <span key={i} title={tip || undefined}>
             {s.url ? (
@@ -682,7 +692,8 @@ export function ScoreView({ results, pending, events, ruleSet, selected, onSelec
           ← All variants ({pending.length || results.length})
         </button>
       )}
-      {bulk && !open && <VariantList results={shown} pending={pending} events={events} onOpen={onSelect} ruleSet={ruleSet} />}
+      {bulk && !open && <VariantList results={shown} pending={pending} events={events} onOpen={onSelect} ruleSet={ruleSet}
+        vcf={jobId && results.length > 0 && events.some((e) => e.type === 'vcf_parsed') ? annotatedVcfUrl(jobId, ruleSet) : undefined} />}
       {(bulk ? (open ? [open] : []) : shown).length > 0 && (
         <CollapseGroup label="score sections">{(bulk ? (open ? [open] : []) : shown).map((r) => (
           <VariantSection key={r.variant.build_variant_id} r={r} onRerun={onRerun}
@@ -827,8 +838,9 @@ function ClassBasis({ r, ruleSet }: { r: VariantResult; ruleSet: RuleSet }) {
 }
 const STRENGTH_SHORT: Record<string, string> = { supporting: 'P', moderate: 'M', strong: 'S', very_strong: 'VS', stand_alone: 'A' }
 
-function VariantList({ results, pending, events, onOpen, ruleSet }: {
+function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
   results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[]; onOpen: (variantId: string) => void; ruleSet: RuleSet
+  vcf?: string
 }) {
   const rank = (r: VariantResult) => {
     const i = CLASS_RANK.indexOf(r.acmg?.classification ?? '')
@@ -851,6 +863,7 @@ function VariantList({ results, pending, events, onOpen, ruleSet }: {
           {counts.map(([c, n]) => (
             <span key={c} className={`rounded-full px-2 py-0.5 ${CLASS_STYLE[c] ?? 'border'}`}>{CLASS_SHORT[c]} {n}</span>
           ))}
+          {vcf && <VcfLink href={vcf} />}
         </span>
       </div>
       <div className="overflow-x-auto">
@@ -957,6 +970,7 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
       const a = e.acmg as AcmgAssessment
       return { title: `Rules applied: ${a.criteria.map((c) => c.code + (c.strength ? `_${c.strength}` : '')).join(', ') || 'no criteria'} → ${a.classification}` }
     }
+    case 'batch_preloaded':
     case 'llm_unavailable':
     case 'notice':
       return { title: e.message as string, tone: 'muted' }

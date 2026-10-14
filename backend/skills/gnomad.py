@@ -8,15 +8,14 @@ from .base import CaseContext, Score, Skill, SkillError, SkillResult
 
 GNOMAD_API = "https://gnomad.broadinstitute.org/api"
 
+VARIANT_FIELDS = ("variant_id "
+                  "exome { ac an homozygote_count hemizygote_count faf95 { popmax popmax_population } } "
+                  "genome { ac an homozygote_count hemizygote_count faf95 { popmax popmax_population } }")
 QUERY = """
 query Variant($variantId: String!, $dataset: DatasetId!) {
-  variant(variantId: $variantId, dataset: $dataset) {
-    variant_id
-    exome { ac an homozygote_count hemizygote_count faf95 { popmax popmax_population } }
-    genome { ac an homozygote_count hemizygote_count faf95 { popmax popmax_population } }
-  }
+  variant(variantId: $variantId, dataset: $dataset) { %s }
 }
-"""
+""" % VARIANT_FIELDS
 
 
 ABSENT_THRESHOLD = "absent or very rare supports PM2 (supporting, ClinGen SVI)"
@@ -44,9 +43,11 @@ class Gnomad(Skill):
             raise SkillError("gnomAD v4 lookups need GRCh38 coordinates")
         variant_id = f"{v.chrom}-{v.pos}-{v.ref}-{v.alt}"
         link = f"https://gnomad.broadinstitute.org/variant/{variant_id}?dataset=gnomad_r4"
-        response = await http.post(GNOMAD_API, json={"query": QUERY, "variables": {"variantId": variant_id, "dataset": "gnomad_r4"}})
-        response.raise_for_status()
-        payload = response.json()
+        payload = ctx.preloaded.pop(self.name, None)  # asked for with the rest of the VCF (skills/_batch.py)
+        if payload is None:
+            response = await http.post(GNOMAD_API, json={"query": QUERY, "variables": {"variantId": variant_id, "dataset": "gnomad_r4"}})
+            response.raise_for_status()
+            payload = response.json()
         errors = payload.get("errors") or []
         record = (payload.get("data") or {}).get("variant")
         if not record:

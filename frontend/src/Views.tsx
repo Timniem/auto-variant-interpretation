@@ -1,9 +1,10 @@
 // Renders the `views` a Toolbox skill returns: tables, line charts, images, protein maps,
 // HTML pages (py3Dmol structures) and genome tracks (Plotly, loaded on first use).
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import type { Alignment, Bars, ProteinMap, View } from './api'
 import { InfoTip, Term } from './Explain'
 import { explain } from './glossary'
+import { useIsDark } from './theme'
 
 const GenomeTracksPlot = lazy(() => import('./GenomeTracks'))
 const LollipopPlot = lazy(() => import('./Lollipop'))
@@ -146,15 +147,48 @@ function Legend({ items }: { items: (readonly [string, string])[] }) {
 
 // A standalone page from the backend (e.g. a py3Dmol structure view), sandboxed:
 // its scripts run, but it cannot reach this app.
+// Background of the py3Dmol frame per theme (dark matches the card colour).
+const FRAME_BG = { light: '#ffffff', dark: '#25292d' }
+
+// Runs inside the sandboxed frame: paints the page and every py3Dmol viewer in the theme
+// the app posts, and keeps retrying until the viewer (created once 3Dmol loads) exists.
+const THEME_SCRIPT = `<script>(function(){
+var bg=null;
+function paint(){if(!bg)return false;var imp='important';document.documentElement.style.setProperty('background',bg,imp);
+if(document.body)document.body.style.setProperty('background',bg,imp);var found=false;
+for(var k in window){if(k.indexOf('viewer_')===0&&window[k]&&window[k].setBackgroundColor){
+try{window[k].setBackgroundColor(bg);window[k].render();found=true}catch(e){}}}return found}
+window.addEventListener('message',function(e){if(!e.data||!e.data.background)return;bg=e.data.background;
+if(paint())return;var n=0,t=setInterval(function(){if(paint()||++n>50)clearInterval(t)},200)});
+})();</script>`
+
+// A standalone page from the backend (a py3Dmol structure), following the app theme.
+// The theme is baked in for the first paint and posted on later changes, so turning
+// the structure is kept when the theme switches.
+function withTheme(html: string, background: string): string {
+  const style = `<style>html,body{background:${background}!important}</style>`
+  const head = html.indexOf('</head>')
+  return head >= 0 ? html.slice(0, head) + style + THEME_SCRIPT + html.slice(head) : style + THEME_SCRIPT + html
+}
+
 function HtmlView({ data, title }: { data: Extract<View, { kind: 'html' }>['data']; title: string }) {
+  const dark = useIsDark()
+  const background = dark ? FRAME_BG.dark : FRAME_BG.light
+  const frame = useRef<HTMLIFrameElement>(null)
+  const first = useRef(background)
+  const srcDoc = useMemo(() => withTheme(data.html, first.current), [data.html])
+  const post = () => frame.current?.contentWindow?.postMessage({ background }, '*')
+  useEffect(post, [background])
   return (
     <div className="space-y-2">
       <iframe
+        ref={frame}
         title={title}
-        srcDoc={data.html}
+        srcDoc={srcDoc}
         sandbox="allow-scripts"
-        className="w-full rounded border bg-white"
-        style={{ height: data.height ?? 420 }}
+        onLoad={post}
+        className="w-full rounded border"
+        style={{ height: data.height ?? 420, background }}
       />
       {data.legend && <Legend items={data.legend} />}
     </div>

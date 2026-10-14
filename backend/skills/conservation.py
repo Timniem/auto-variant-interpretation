@@ -155,6 +155,9 @@ class Conservation(Skill):
             r = await http.get(COMPARA.format(gene_id=gene_id), params=params, headers={"Accept": "application/json"})
             r.raise_for_status()
             orths = orthologues(r.json(), seq)
+        except httpx.HTTPStatusError as exc:
+            detail = " ".join(exc.response.text.split())[:120]
+            return f"Ensembl Compara unavailable (HTTP {exc.response.status_code}{': ' + detail if detail else ''})"
         except (httpx.HTTPError, ValueError) as exc:
             return f"Ensembl Compara unavailable ({exc.__class__.__name__})"
         if not orths:

@@ -110,6 +110,8 @@ class CaseContext(BaseModel):
     annotations: Dict[str, Any] = Field(default_factory=dict)
     # Skills that already ran successfully on this case.
     ran: List[str] = Field(default_factory=list)
+    # Answers fetched for many variants at once (skills/_batch.py), by skill name; a skill takes its own once.
+    preloaded: Dict[str, Any] = Field(default_factory=dict, exclude=True)
 
 
 class SkillError(Exception):

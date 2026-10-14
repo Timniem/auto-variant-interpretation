@@ -105,6 +105,8 @@ class AlphaGenomeAvi(Skill):
     # The Atlas client arrived in alphagenome 0.9.0 (September 2026).
     required_packages = {"alphagenome.atlas": "alphagenome>=0.9.0"}
     prefetchable = True
+    # Checked before the skill runs: an indel or a GRCh37-only variant is skipped, not an error.
+    applies_to = ["snv", "grch38"]
     timeout = 60.0
 
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:

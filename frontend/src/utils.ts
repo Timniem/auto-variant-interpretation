@@ -16,3 +16,6 @@ export function shortSeq(text: string, keep = 3): string {
     .replace(LONG_SEQ, (s) => `${s.slice(0, keep)}...${s.slice(-keep)}`)
     .replace(LONG_PROTEIN, (s) => `${s.slice(0, 6)}...${s.slice(-6)}`)
 }
+
+// Dates and times are always written in English (e.g. "14 Oct 2026, 09:26"), whatever the browser's or system's language.
+export const DATE_LOCALE = 'en-GB'

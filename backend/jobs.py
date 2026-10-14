@@ -10,7 +10,7 @@ import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import history
@@ -19,8 +19,8 @@ from agents.chain import load_chain, rescore, run_chain
 from normalization import EnsemblReference, NormalizationError, NormalizedVariant
 from normalization.sv import structural_chain
 from normalization.sv import normalize_any as normalize  # SV notations become SVs (CNVs and others), the rest small variants
-from services import report
-from skills import CaseContext, SkillResult, registry
+from services import annotated_vcf, report
+from skills import CaseContext, SkillResult, _batch, registry
 
 router = APIRouter(tags=["jobs"])
 
@@ -45,6 +45,7 @@ class Job:
         self.tools: Dict[str, Dict[str, Any]] = {}  # toolbox results by variant, tool and arguments
         self.prefetch: Dict[str, Dict[str, Dict[str, Any]]] = {}  # scoring tool results by variant and tool, failed ones too
         self._changed = asyncio.Condition()
+        self.vcf: Optional[Dict[str, Any]] = None  # a VCF job's header and records, for the annotated VCF
         self.task: Optional["asyncio.Task[None]"] = None  # the running interpretation, so it can be cancelled
 
     async def emit(self, type_: str, data: Optional[Dict[str, Any]] = None) -> None:
@@ -60,7 +61,7 @@ class Job:
     def save(self) -> None:
         """Write the finished job to the history, so it can be reopened later."""
         try:
-            history.save({**self.summary(), "input": self.input, "events": self.events, "tools": self.tools, "prefetch": self.prefetch,
+            history.save({**self.summary(), "input": self.input, "events": self.events, "tools": self.tools, "prefetch": self.prefetch, "vcf": self.vcf,
                           "cases": {vid: ctx.model_dump(mode="json") for vid, ctx in self.cases.items()}})
         except Exception:  # the history is a convenience; never fail the job over it
             pass
@@ -71,6 +72,7 @@ class Job:
         job.id, job.status, job.created_at = record["id"], record.get("status", "done"), record.get("created_at", 0)
         job.events, job.results, job.tools = record.get("events", []), record.get("results", []), record.get("tools", {})
         job.prefetch = record.get("prefetch", {})
+        job.vcf = record.get("vcf")
         for vid, ctx in (record.get("cases") or {}).items():
             try:
                 job.cases[vid] = CaseContext.model_validate(ctx)
@@ -143,6 +145,13 @@ async def _interpret(job: Job, variants: List[NormalizedVariant], hpo_terms: Lis
     chain = load_chain(job.chain)  # structural variants always use their own chain (normalization/sv.py CHAINS)
     limit = asyncio.Semaphore(VCF_CONCURRENCY if len(variants) > 1 else 1)
 
+    contexts = {v.variant_id: CaseContext(variant=v, hpo_terms=hpo_terms) for v in variants}
+    if len(variants) > 1:  # VEP and gnomAD answer many variants per request: ask them once for the whole VCF
+        await _batch.preload(list(contexts.values()))
+        got = {name: sum(name in c.preloaded for c in contexts.values()) for name in ("ensembl_vep", "gnomad")}
+        await job.emit("batch_preloaded", {"message": f"Asked Ensembl VEP ({got['ensembl_vep']}/{len(variants)}) and gnomAD "
+                                                      f"({got['gnomad']}/{len(variants)}) about all variants at once"})
+
     async def one(i: int, variant: NormalizedVariant) -> None:
         async with limit:
             await job.emit("variant_started", {"index": i, "total": len(variants), "variant_id": variant.variant_id})
@@ -150,7 +159,7 @@ async def _interpret(job: Job, variants: List[NormalizedVariant], hpo_terms: Lis
             async def emit(type_: str, data: Dict[str, Any], _vid: str = variant.variant_id) -> None:
                 await job.emit(type_, {"variant_id": _vid, **data})
 
-            ctx = CaseContext(variant=variant, hpo_terms=hpo_terms)
+            ctx = contexts[variant.variant_id]
             job.cases[variant.variant_id] = ctx
 
             def keep(skill_result: SkillResult, _vid: str = variant.variant_id) -> None:
@@ -210,6 +219,7 @@ async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[s
         lines = text.splitlines()
         header = [l for l in lines if l.startswith("##")]
         records = [l for l in lines if l and not l.startswith("#")]
+        columns = next((l for l in lines if l.startswith("#CHROM")), None)
         build = build or vcf_build(header) or "GRCh38"
         await job.emit("vcf_parsed", {"records": len(records), "build": build})
 
@@ -220,6 +230,7 @@ async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[s
         variants: List[NormalizedVariant] = []
         seen: set = set()
         unreadable = duplicates = used_records = 0
+        ids_by_line: Dict[str, List[str]] = {}  # record number -> its variants in ALT order, for the annotated VCF
 
         def prepare(record: str) -> Optional[str]:
             fields = record.split("\t")
@@ -257,6 +268,7 @@ async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[s
                     unreadable += 1
                     await job.emit("normalization_error", {"line": n + 1, "input": line, "error": str(normalized)})
                     continue
+                ids_by_line[str(n + 1)] = [v.variant_id for v in normalized]
                 new = [v for v in normalized if v.variant_id not in seen][:limit - len(variants)]
                 duplicates += len(normalized) - len([v for v in normalized if v.variant_id not in seen])
                 seen.update(v.variant_id for v in new)
@@ -266,6 +278,7 @@ async def _run_vcf(job: Job, raw: bytes, build: Optional[str], hpo_terms: List[s
                                                   "progress": (n + 1) / len(records)})
             i += len(window)
 
+        job.vcf = {"header": header, "columns": columns, "records": records[:used_records], "ids": ids_by_line}
         notes = []
         if used_records < len(records):
             notes.append(f"The VCF has {len(records)} variants; only the first {limit} are interpreted. This app interprets "
@@ -423,6 +436,21 @@ async def variant_report(job_id: str, variant_id: str, rule_set: Optional[str] =
         gene = (result.get("annotations") or {}).get("gene") or "variant"
         headers["Content-Disposition"] = f'attachment; filename="{re.sub(r"[^A-Za-z0-9._-]+", "_", f"{gene}_{variant_id}")}_report.html"'
     return HTMLResponse(page, headers=headers)
+
+
+@router.get("/jobs/{job_id}/annotated.vcf")
+async def annotated_vcf_download(job_id: str, rule_set: Optional[str] = None) -> Response:
+    """The job's VCF with the scores and the predicted ACMG class added as INFO fields (VI_*).
+    Only for VCF jobs; one saved before the VCF was kept gets a VCF of its variants."""
+    job = _get_job(job_id)
+    if job.kind != "vcf":
+        raise HTTPException(409, "the annotated VCF is for jobs that started from a VCF")
+    if not job.results:
+        raise HTTPException(409, "no variant has a result yet")
+    text = annotated_vcf.build({"vcf": job.vcf, "input": job.input}, job.results, rule_set)
+    stem = re.sub(r"(\.vcf)?(\.gz)?$", "", job.input or "", flags=re.I)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", stem or job.id)[:80] + ".annotated.vcf"
+    return Response(text, media_type="text/vcf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/jobs/{job_id}/tools")

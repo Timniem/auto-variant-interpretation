@@ -73,6 +73,7 @@ _APPLIES = {
              "only for nonsense, frameshift, canonical splice and start-loss variants"),
     "snv": (lambda ctx: len(ctx.variant.ref) == 1 and len(ctx.variant.alt) == 1, "only for single-nucleotide variants"),
     "gene": (lambda ctx: bool(ctx.annotations.get("gene")), "only for variants in a gene"),
+    "grch38": (lambda ctx: ctx.variant.build == "GRCh38", "only for GRCh38 variants"),
 }
 
 

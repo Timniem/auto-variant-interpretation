@@ -1,9 +1,10 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { Button } from "./ui/button";
 import { ThemeToggle } from "./ThemeToggle";
+import { AboutDialog } from "./About";
 import { useTheme } from '@/theme';
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
-import { ArrowUp, FileUp, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { ArrowUp, FileUp, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { CasePanel, SettingsDialog } from "./Settings";
 import { HistoryPanel, title as entryTitle } from "./History";
 import { Dots } from "./Dots";
@@ -240,8 +241,17 @@ export default function App() {
     setVariant("");
     startJob(file.name, () => api.createVcfJob(file, build));
   };
+  // Back to an empty input for a new variant or VCF; a job that is still running carries on in the background.
+  const newQuery = () => {
+    reset();
+    setRunning(false);
+    setVariant("");
+    setJobInput("");
+  };
   const background = history.filter((e) => e.status === 'running' && e.id !== jobId);
 
+  // While a job is open the input is hidden; "New" brings it back.
+  const jobOpen = !!jobId || starting;
   const hasOutput = events.length > 0 || !!error;
 
   return (
@@ -261,7 +271,7 @@ export default function App() {
         <div className="h-full flex flex-col" style={{ width: sidebarWidth }}>
           {/* Sidebar header: title + collapse button, aligned with the top bar */}
           <div className="flex items-center justify-between p-2 pl-4">
-            <span className="font-medium">Variant interpreter</span>
+            <span className="font-medium">Auto variant interpreter</span>
             <Button
               onClick={toggleSidebar}
               variant="ghost"
@@ -285,6 +295,12 @@ export default function App() {
 
           <div className="pt-4 flex-1 min-h-0 overflow-y-auto">
             <CasePanel build={build} setBuild={setBuild} ruleSet={ruleSet} setRuleSet={setRuleSet} />
+            <div className="px-3 pt-5">
+              <Button onClick={newQuery} size="sm" className="w-full gap-1 border border-orange-300/30 bg-orange-300/10 text-orange-900 shadow-none hover:bg-orange-300/25 dark:bg-orange-300/20 dark:text-orange-200 dark:hover:bg-orange-300/30"
+                title="Interpret another variant or VCF (an open job is kept in the history)">
+                <Plus className="h-4 w-4" /> New variant or VCF
+              </Button>
+            </div>
             <HistoryPanel entries={history} activeId={jobId} onOpen={openSaved} onDelete={deleteSaved} ruleSet={ruleSet} />
           </div>
 
@@ -336,15 +352,18 @@ export default function App() {
           >
             <PanelLeftOpen className="h-4 w-4" />
           </Button>
-          <ThemeToggle theme={theme} setTheme={setTheme} />
+          <div className="flex items-center gap-1">
+            <AboutDialog />
+            <ThemeToggle theme={theme} setTheme={setTheme} />
+          </div>
         </div>
 
         {/* Content */}
-        <div className={`flex-1 p-6 overflow-auto flex flex-col ${hasOutput ? '' : 'justify-center'}`}>
-          {!hasOutput && <h2 className="text-xl font-semibold mb-4 text-center">Input Variant</h2>}
+        <div className={`flex-1 p-6 overflow-auto flex flex-col ${jobOpen ? '' : 'justify-center'}`}>
+          {!jobOpen && <h2 className="text-xl font-semibold mb-4 text-center">Input Variant</h2>}
 
           {/* Centered input with buttons inside */}
-          <div className="flex justify-center items-center">
+          {!jobOpen && <div className="flex justify-center items-center">
             <div className="relative max-w-2xl w-full">
               <input
                 value={variant}
@@ -388,7 +407,7 @@ export default function App() {
                 <ArrowUp className="h-4 w-4" />
               </Button>
             </div>
-          </div>
+          </div>}
 
           {background.length > 0 && (
             <div className="mx-auto mt-3 w-full max-w-2xl space-y-1 rounded-md border bg-muted/50 px-3 py-2 text-sm" role="status">
@@ -408,7 +427,7 @@ export default function App() {
           )}
 
           {hasOutput && (
-            <div className="mx-auto mt-4 w-full max-w-3xl space-y-4">
+            <div className={`mx-auto w-full max-w-3xl space-y-4 ${jobOpen ? '' : 'mt-4'}`}>
               {(error || statusLine(events, running)) && (
                 <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" role="status">
                   {error ? <Dismissible key={error} className="text-destructive"><LongText text={error} /></Dismissible> : <span><LongText text={statusLine(events, running)} max={160} />{running && <Dots />}</span>}
@@ -427,6 +446,9 @@ export default function App() {
           )}
 
         </div>
+        <p className="w-full h-10 p-2 pb-1 text-xs text-center text-muted-foreground" title="Many of the services this app uses allow academic, non-commercial use only; see the info button">
+              For academic, non-commercial use only.
+        </p>
       </div>
     </div>
   );
