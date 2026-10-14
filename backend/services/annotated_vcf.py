@@ -9,9 +9,11 @@ before its records were kept gets a VCF of its interpreted variants (GRCh38).
 
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 PREFIX = "VI_"
+SUMMARY = "summary"
 SOURCE = "auto-variant-interpreter"
 
 # Fixed fields: (key in the per-variant values, ID, Type, Description)
@@ -21,9 +23,15 @@ FIXED = [
     ("hgvsc", "VI_HGVSC", "String", "HGVS c. description (Ensembl VEP)"),
     ("hgvsp", "VI_HGVSP", "String", "HGVS p. description (Ensembl VEP)"),
     ("consequence", "VI_CONSEQUENCE", "String", "Consequence terms, separated by |"),
-    ("acmg_class", "VI_ACMG_CLASS", "String", "Predicted ACMG/AMP class"),
-    ("acmg_criteria", "VI_ACMG_CRITERIA", "String", "ACMG/AMP criteria met as code_strength, separated by |"),
-    ("acmg_points", "VI_ACMG_POINTS", "Float", "Sum of the points of the criteria met (ClinGen SVI Bayesian points)"),
+    ("acmg_class", "VI_ACMG_CLASS", "String", "Predicted class (ACMG/AMP; for CNVs and SVs the ACMG/ClinGen CNV points)"),
+    ("acmg_criteria", "VI_ACMG_CRITERIA", "String",
+     "Criteria met, separated by |: code_strength for small variants, code(points) for CNVs and SVs"),
+    ("acmg_points", "VI_ACMG_POINTS", "Float", "Sum of the points of the criteria met (ClinGen SVI points; CNV/SV: ACMG/ClinGen CNV points)"),
+    ("sv_genes", "VI_SV_GENES", "String",
+     "CNV/SV: protein-coding genes overlapped (CNV) or at a breakpoint (other SVs), separated by |"),
+    ("sv_gene_count", "VI_SV_GENE_COUNT", "Integer", "CNV/SV: number of protein-coding genes overlapped or at a breakpoint"),
+    ("omim_morbid_genes", "VI_OMIM_MORBID_GENES", "String", "CNV/SV: OMIM morbid genes among them, separated by |"),
+    ("repeat_locus", "VI_REPEAT_LOCUS", "String", "Tandem repeat: the known disease repeat locus"),
     ("acmg_rules_class", "VI_ACMG_RULES_CLASS", "String",
      "Class from the criteria alone; differs from VI_ACMG_CLASS when a ClinVar expert panel class was adopted"),
     ("acmg_classified_by", "VI_ACMG_CLASSIFIED_BY", "String", "Where VI_ACMG_CLASS comes from: rules or clinvar_expert"),
@@ -31,9 +39,20 @@ FIXED = [
 ]
 
 
+ASCII = {"≥": ">=", "≤": "<=", "…": "...", "–": "-", "—": "-", "×": "x", "−": "-", "’": "'", "‘": "'", "“": "'", "”": "'",
+         "µ": "u", "Δ": "delta", "→": "->"}
+
+
+def ascii_text(text: str) -> str:
+    """Plain ASCII, which every VCF reader accepts (VCF 4.2 and older tools reject other characters)."""
+    for char, plain in ASCII.items():
+        text = text.replace(char, plain)
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+
+
 def encode(value: Any) -> str:
-    """An INFO value: VCF's reserved characters percent-encoded, spaces as underscores."""
-    text = f"{value:.6g}" if isinstance(value, float) else str(value)
+    """An INFO value: ASCII, VCF's reserved characters percent-encoded, spaces as underscores."""
+    text = ascii_text(f"{value:.6g}" if isinstance(value, float) else str(value))
     for char, code in (("%", "%25"), (";", "%3B"), ("=", "%3D"), (",", "%2C"), ("\t", "%09"), ("\n", "%0A"), ("\r", "%0D")):
         text = text.replace(char, code)
     return re.sub(r"\s+", "_", text.strip()) or "."
@@ -41,6 +60,34 @@ def encode(value: Any) -> str:
 
 def score_id(tool: str, name: str) -> str:
     return PREFIX + (re.sub(r"[^A-Za-z0-9]+", "_", f"{tool}_{name}").strip("_") or "score")
+
+
+MAX_GENES = 100  # a large CNV lists its first genes and how many more
+MAX_SUMMARY = 500
+
+
+def _genes(annotations: Dict[str, Any]) -> List[str]:
+    """Protein-coding genes a CNV overlaps, or that sit at an SV's breakpoints."""
+    if isinstance(annotations.get("cnv_genes"), list):
+        genes = [g.get("symbol") for g in annotations["cnv_genes"] if g.get("biotype") == "protein_coding"]
+    else:
+        genes = [g.get("symbol") for p in annotations.get("sv_breakpoints") or [] for g in p.get("genes") or []
+                 if g.get("biotype") == "protein_coding"]
+    return list(dict.fromkeys(g for g in genes if g))
+
+
+def _capped(items: List[str], limit: int = MAX_GENES) -> Optional[str]:
+    if not items:
+        return None
+    return "|".join(items[:limit]) + (f"|+{len(items) - limit}_more" if len(items) > limit else "")
+
+
+def _criterion(c: Dict[str, Any]) -> str:
+    if c.get("strength"):
+        return f"{c['code']}_{c['strength']}"
+    if c.get("points") is not None:  # CNV/SV criteria carry points, not a strength
+        return f"{c['code']}({c['points']:+g})"
+    return c["code"]
 
 
 def _number(value: Any) -> bool:
@@ -61,7 +108,7 @@ def variant_values(result: Dict[str, Any], rule_set: Optional[str] = None) -> Di
         "hgvsp": annotations.get("hgvsp"),
         "consequence": "|".join(consequence) if isinstance(consequence, list) else consequence,
         "acmg_class": acmg.get("classification"),
-        "acmg_criteria": "|".join(f"{c['code']}_{c['strength']}" if c.get("strength") else c["code"] for c in criteria) or None,
+        "acmg_criteria": "|".join(_criterion(c) for c in criteria) or None,
         "acmg_points": acmg.get("points"),
         "acmg_rules_class": acmg.get("rules_classification"),
         "acmg_classified_by": acmg.get("classified_by"),
@@ -72,6 +119,18 @@ def variant_values(result: Dict[str, Any], rule_set: Optional[str] = None) -> Di
         key = (s.get("tool") or "", s.get("name") or "")
         if s.get("value") is not None and key not in scores:  # a tool can repeat a score; the first one counts
             scores[key] = s["value"]
+    if (result.get("variant") or {}).get("kind") in ("cnv", "sv", "tr"):
+        # Structural variants: most evidence is overlaps with other records (gnomAD-SV, DECIPHER, DGV, ClinVar,
+        # ClinGen regions) with few single numbers, so each tool's one-line finding goes in as well.
+        genes = _genes(annotations)
+        values.update({"sv_genes": _capped(genes), "sv_gene_count": annotations.get("protein_coding_genes", len(genes)),
+                       "omim_morbid_genes": _capped(list(annotations.get("omim_morbid_genes") or [])),
+                       "repeat_locus": annotations.get("repeat_locus")})
+        for e in result.get("evidence") or []:
+            summary = (e.get("summary") or "").strip()
+            key = (e.get("source") or "", SUMMARY)
+            if summary and e.get("source") and key not in scores:
+                scores[key] = summary if len(summary) <= MAX_SUMMARY else summary[:MAX_SUMMARY - 3] + "..."
     return {"fixed": values, "scores": scores, "framework": acmg.get("framework")}
 
 
@@ -94,13 +153,14 @@ def _score_header(per_variant: List[Dict[str, Any]], results: List[Dict[str, Any
         kind = "Integer" if all(isinstance(v, int) and not isinstance(v, bool) for v in vals) else \
             "Float" if all(_number(v) for v in vals) else "String"
         threshold = about.get(key, {}).get("threshold")
-        description = f"{key[0]}: {key[1]}" + (f" ({threshold})" if threshold else "")
+        description = (f"CNV/SV: what the {key[0]} tool found, in one line" if key[1] == SUMMARY else
+                       f"{key[0]}: {key[1]}" + (f" ({threshold})" if threshold else ""))
         header[key] = (id_, kind, description.replace('"', "'"))
     return header
 
 
 def _info_line(id_: str, kind: str, description: str) -> str:
-    return f'##INFO=<ID={id_},Number=A,Type={kind},Description="{description}",Source="{SOURCE}">'
+    return f'##INFO=<ID={id_},Number=A,Type={kind},Description="{ascii_text(description)}",Source="{SOURCE}">'
 
 
 def _alleles(alts: List[str], ids: List[str]) -> List[Optional[str]]:
@@ -138,11 +198,36 @@ def build(job: Dict[str, Any], results: List[Dict[str, Any]], rule_set: Optional
         header = ["##fileformat=VCFv4.2"]
         columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
         records = []
+        sv = False
+        tr = False
         for r in ordered:
             v = r.get("variant") or {}
-            records.append(("\t".join([str(v.get("chrom")), str(v.get("pos")), ".", v.get("ref") or "N", v.get("alt") or ".",
-                                       ".", ".", "."]), [v.get("variant_id")]))
+            pos, info = v.get("pos"), "."
+            if v.get("kind") in ("cnv", "sv", "tr") and v.get("sv_type"):
+                sv = True
+                alt = v.get("alt") or ""
+                if alt.startswith("<") and v["sv_type"] in ("DEL", "DUP", "INV", "CNV") and pos:
+                    pos -= 1  # a symbolic allele's POS is the base before the event
+                fields = [f"SVTYPE={v['sv_type']}"]
+                if v["sv_type"] != "BND" and v.get("end"):
+                    fields.append(f"END={v['end']}")
+                if v.get("svlen"):
+                    fields.append(f"SVLEN={v['svlen']}")
+                if v["sv_type"] == "TR" and v.get("repeat_count"):
+                    fields.append(f"RUC={str(int(v['repeat_count']))}")
+                    fields.append(f"RUS={v['motif']}")
+                    tr = True
+                info = ";".join(fields)
+            records.append(("\t".join([str(v.get("chrom")), str(pos), ".", v.get("ref") or "N", v.get("alt") or ".",
+                                       ".", ".", info]), [v.get("variant_id")]))
         header.append("##reference=GRCh38")
+        if sv:
+            header += ['##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">',
+                       '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant">',
+                       '##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Length of the structural variant">']
+        if tr:
+            header += ['##INFO=<ID=RUC,Number=1,Type=String,Description="Repeat Unit Counts">',
+                       '##INFO=<ID=RUS,Number=1,Type=String,Description="Repeat Unit sequence">',]
     if not header or not header[0].startswith("##fileformat"):
         header.insert(0, "##fileformat=VCFv4.2")
 

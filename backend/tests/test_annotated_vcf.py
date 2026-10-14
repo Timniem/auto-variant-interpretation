@@ -101,6 +101,36 @@ class AnnotatedVcfTests(unittest.TestCase):
         self.assertEqual(record[:5], ["17", "43045712", ".", "G", "A"])
         self.assertIn("##reference=GRCh38", text)
 
+    def test_structural_variants(self):
+        genes = [{"symbol": f"G{i}", "biotype": "protein_coding"} for i in range(120)] + [{"symbol": "LNC1", "biotype": "lncRNA"}]
+        cnv = {
+            "variant": {"variant_id": "22-18912231-21465672-DEL", "chrom": "22", "pos": 18912231, "end": 21465672, "ref": "N",
+                        "alt": "<DEL>", "kind": "cnv", "sv_type": "DEL"},
+            "annotations": {"cnv_genes": genes, "protein_coding_genes": 120, "omim_morbid_genes": ["G3", "G7"]},
+            "evidence": [{"source": "clingen_cnv", "summary": "Established haploinsufficient region: 22q11.2 (whole); pLI \u2265 0.9."},
+                         {"source": "gnomad_sv", "summary": "No gnomAD-SV v4 deletions overlap this 2.55 Mb loss."}],
+            "scores": [],
+            "acmg": {"classification": "Pathogenic", "framework": "cnv", "points": 1.9,
+                     "criteria": [{"code": "2A", "points": 1.0}, {"code": "3C", "points": 0.9}]},
+        }
+        vcf = {"header": ["##fileformat=VCFv4.2"], "records": ["22\t18912230\t.\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=21465672"],
+               "ids": {"1": ["22-18912231-21465672-DEL"]}}
+        text = annotated_vcf.build({"vcf": vcf}, [cnv])
+        fields = info(text.splitlines()[-1])
+        self.assertEqual((fields["SVTYPE"], fields["END"]), ("DEL", "21465672"))
+        self.assertEqual(fields["VI_ACMG_CRITERIA"], "2A(+1)|3C(+0.9)")
+        self.assertEqual(fields["VI_SV_GENE_COUNT"], "120")
+        self.assertTrue(fields["VI_SV_GENES"].endswith("|G99|+20_more"))
+        self.assertEqual(fields["VI_OMIM_MORBID_GENES"], "G3|G7")
+        self.assertEqual(fields["VI_clingen_cnv_summary"], "Established_haploinsufficient_region:_22q11.2_(whole)%3B_pLI_>%3D_0.9.")
+        self.assertIn("VI_gnomad_sv_summary", declared(text))
+        text.encode("ascii")  # every reader accepts it
+
+        # A job saved before its VCF was kept: the SV is written as a VCF SV record.
+        record = annotated_vcf.build({"vcf": None}, [cnv]).splitlines()[-1].split("\t")
+        self.assertEqual(record[:5], ["22", "18912230", ".", "N", "<DEL>"])
+        self.assertTrue(record[7].startswith("SVTYPE=DEL;END=21465672;"))
+
 
 class AnnotatedVcfApiTests(unittest.TestCase):
     def test_vcf_job_download(self):

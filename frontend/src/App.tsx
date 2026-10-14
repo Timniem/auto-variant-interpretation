@@ -271,7 +271,7 @@ export default function App() {
         <div className="h-full flex flex-col" style={{ width: sidebarWidth }}>
           {/* Sidebar header: title + collapse button, aligned with the top bar */}
           <div className="flex items-center justify-between p-2 pl-4">
-            <span className="font-medium">Auto variant interpreter</span>
+            <span className="font-medium">auto-variant-interpreter</span>
             <Button
               onClick={toggleSidebar}
               variant="ghost"
@@ -296,7 +296,7 @@ export default function App() {
           <div className="pt-4 flex-1 min-h-0 overflow-y-auto">
             <CasePanel build={build} setBuild={setBuild} ruleSet={ruleSet} setRuleSet={setRuleSet} />
             <div className="px-3 pt-5">
-              <Button onClick={newQuery} size="sm" className="w-full gap-1 border border-orange-300/30 bg-orange-300/10 text-orange-900 shadow-none hover:bg-orange-300/25 dark:bg-orange-300/20 dark:text-orange-200 dark:hover:bg-orange-300/30"
+              <Button onClick={newQuery} size="sm" className="w-full gap-1 border bg-background text-foreground shadow-none hover:bg-secondary dark:bg-background dark:text-foreground dark:hover:bg-secondary"
                 title="Interpret another variant or VCF (an open job is kept in the history)">
                 <Plus className="h-4 w-4" /> New variant or VCF
               </Button>
