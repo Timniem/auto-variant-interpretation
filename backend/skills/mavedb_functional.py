@@ -6,17 +6,22 @@ MaveDB maps them to the genome and registers them with the ClinGen Allele
 Registry, so a variant is found by its ClinGen allele ID (CAid):
 
 1. ClinGen Allele Registry: GRCh38 HGVS -> CAid.
-2. MaveDB POST /variants/clingen-allele-id-lookups: every measurement of that
-   allele (exact match), plus measurements of the same amino-acid change made
-   by a different nucleotide change.
-3. For each score set, its calibrations (score ranges labelled functionally
-   normal / abnormal, many with an ACMG PS3/BS3 strength from OddsPath).
+2. MaveDB GET /clingen-alleles/{CAid}/measurements (MaveDB 2026.3.0, which
+   removed POST /variants/clingen-allele-id-lookups on 15 Oct 2026): every
+   measurement of that allele ("direct"), plus protein-level measurements of
+   its amino-acid change ("protein_consequence"), each with the calibrated
+   functional class inline (score range labelled functionally normal /
+   abnormal, many with an ACMG PS3/BS3 strength from OddsPath).
+3. The score distribution of the first directly measured assay, for the chart
+   (one CSV download; MaveDB sheds load on large CSV builds).
+
+One MaveDB request per variant, two when it was measured; answers are cached
+(skills/_polite.py).
 
 Calibrated classes can support PS3 (abnormal) or BS3 (normal) at the stated
 strength; uncalibrated scores are shown for context only.
 """
 
-import asyncio
 import csv
 import io
 import math
@@ -30,9 +35,11 @@ from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
 
 ALLELE_REGISTRY = "https://reg.genome.network/allele"
 MAVEDB_API = "https://api.mavedb.org/api/v1"
-MAX_SETS = 6  # score sets fetched in detail
-HIST_SETS = 3  # score sets with a distribution chart
+MAX_SETS = 6  # score sets shown
 BINS = 40
+# How a measurement relates to the queried allele (MaveDB MeasurementRelationship).
+RELATIONSHIP = {"direct": "this variant", "protein_consequence": "same amino-acid change",
+                "nucleotide_encoding": "same amino-acid change"}
 
 
 def minimal(pos: int, ref: str, alt: str) -> Tuple[int, str, str]:
@@ -54,8 +61,10 @@ def genomic_hgvs(chrom: str, pos: int, ref: str, alt: str, build: str = "GRCh38"
 
 
 def score_of(measurement: Dict[str, Any]) -> Optional[float]:
-    data = measurement.get("data") or {}
-    value = (data.get("score_data") or data.get("scoreData") or {}).get("score")
+    value = measurement.get("score")
+    if value is None:  # the old lookup's shape
+        data = measurement.get("data") or {}
+        value = (data.get("score_data") or data.get("scoreData") or {}).get("score")
     try:
         return float(value)
     except (TypeError, ValueError):
@@ -91,6 +100,16 @@ def classify(score: Optional[float], calibration: Optional[Dict[str, Any]]) -> O
                     "oddspath": fc.get("oddspathsRatio"), "calibration": calibration.get("title")}
     return {"label": "between calibrated ranges (indeterminate)", "class": "indeterminate", "criterion": None,
             "strength": None, "oddspath": None, "calibration": calibration.get("title")}
+
+
+def inline_class(fc: Optional[Dict[str, Any]], title: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A measurement's inline classification (the calibration's call for this variant) as classify() returns it."""
+    if not fc:
+        return None
+    acmg = fc.get("acmgClassification") or {}
+    return {"label": fc.get("label"), "class": fc.get("functionalClassification"), "criterion": acmg.get("criterion"),
+            "strength": (acmg.get("evidenceStrength") or "").lower() or None, "oddspath": fc.get("oddspathsRatio"),
+            "calibration": title, "range": fc.get("range")}
 
 
 def histogram(scores: List[float], bins: int = BINS) -> Tuple[List[float], List[int]]:
@@ -132,87 +151,78 @@ class MavedbFunctional(Skill):
             raise SkillError(f"no ClinGen allele ID for {hgvs}")
         ctx.annotations["clingen_allele_id"] = caid
 
-        r = await http.post(f"{MAVEDB_API}/variants/clingen-allele-id-lookups", json={"clingenAlleleIds": [caid]})
-        r.raise_for_status()
-        lookup = next((x for x in r.json() if x.get("clingenAlleleId") == caid), None) or {}
-        found: List[Tuple[str, Dict[str, Any]]] = []
-        for m in ((lookup.get("exactMatch") or {}).get("variantEffectMeasurements") or []):
-            found.append(("this variant", m))
-        for group in lookup.get("equivalentAa") or []:
-            for m in group.get("variantEffectMeasurements") or []:
-                found.append(("same amino-acid change", m))
+        r = await http.get(f"{MAVEDB_API}/clingen-alleles/{caid}/measurements")
+        if r.status_code == 404:
+            measurements: List[Dict[str, Any]] = []
+        else:
+            r.raise_for_status()
+            measurements = [m for m in r.json() if isinstance(m, dict)]
+        found = [(RELATIONSHIP.get(m.get("relationship"), "related change"), m) for m in measurements]
+        found.sort(key=lambda km: km[0] != "this variant")  # direct measurements first, MaveDB's order within
         link = f"https://mavedb.org/search?search={caid}"
         if not found:
             return self.ok(self.evidence(
                 f"No MaveDB assay has measured this variant ({caid}) or the same amino-acid change.",
                 {"clingen_allele_id": caid, "found": 0}, [link]))
 
-        # Exact matches first; one row per score set.
+        # One row per score set.
         seen, rows = set(), []
         for kind, m in found:
-            urn = (m.get("scoreSet") or {}).get("urn")
+            urn = m.get("scoreSetUrn")
             if urn and urn not in seen:
                 seen.add(urn)
                 rows.append((kind, m))
         rows = rows[:MAX_SETS]
-        details = await asyncio.gather(*(self._score_set(http, (m.get("scoreSet") or {})["urn"]) for _, m in rows),
-                                       return_exceptions=True)
 
         table, scores, views, parts, data_sets = [], [], [], [], []
-        for (kind, m), detail in zip(rows, details):
-            ss = m.get("scoreSet") or {}
-            urn, title = ss.get("urn"), ss.get("title") or ss.get("urn")
-            detail = None if isinstance(detail, BaseException) else detail
-            calibration = primary_calibration((detail or {}).get("scoreCalibrations") or [])
+        for kind, m in rows:
+            urn, title = m.get("scoreSetUrn"), m.get("scoreSetTitle") or m.get("scoreSetUrn")
             score = score_of(m)
-            fc = classify(score, calibration)
+            fc = inline_class(m.get("classification"), title)
             label = (fc or {}).get("label") or ("not calibrated" if score is not None else "no score")
             evidence = ""
             if fc and fc.get("criterion"):
                 evidence = f"{fc['criterion']} {fc['strength'] or ''}".strip()
-            table.append([title, kind, m.get("hgvsNt") or "–", m.get("hgvsPro") or "–",
+            hgvs = m.get("assayLevelHgvs") or m.get("submittedHgvs")
+            protein = m.get("assayLevel") == "protein"
+            table.append([title, kind, "–" if protein or not hgvs else hgvs, hgvs if protein and hgvs else "–",
                           "–" if score is None else round(score, 3), label, evidence or "–"])
             direction = {"abnormal": "pathogenic", "normal": "benign"}.get((fc or {}).get("class"), "neutral")
             if score is not None:
                 criterion = (fc or {}).get("criterion")
+                ruo = m.get("classificationIsResearchUseOnly")
                 scores.append(Score(
                     tool="MaveDB", name=f"{title} ({kind})", value=round(score, 3),
-                    display=f"{score:.3g}: {label}", direction=direction if kind == "this variant" else "neutral",
-                    acmg=(f"{criterion} ({fc['strength']})" if criterion and fc.get("strength") else criterion) if kind == "this variant" else None,
-                    threshold=(f"{fc['calibration']} calibration" + (f", OddsPath {fc['oddspath']:.3g}" if fc.get("oddspath") else "")
+                    display=f"{score:.3g}: {label}", direction=direction if kind == "this variant" and not ruo else "neutral",
+                    acmg=(f"{criterion} ({fc['strength']})" if criterion and fc.get("strength") else criterion)
+                    if kind == "this variant" and not ruo else None,
+                    threshold=("MaveDB calibration" + (f", OddsPath {fc['oddspath']:.3g}" if fc.get("oddspath") else "")
                                if fc else "no calibration; context only")))
                 parts.append(f"{title}: {score:.3g} ({label}{', ' + evidence if evidence else ''}){'' if kind == 'this variant' else ' for the same amino-acid change'}")
             data_sets.append({"urn": urn, "title": title, "match": kind, "score": score, "classification": fc,
-                              "hgvs_nt": m.get("hgvsNt"), "hgvs_pro": m.get("hgvsPro")})
+                              "hgvs_nt": None if protein else hgvs, "hgvs_pro": hgvs if protein else None,
+                              "variant_urn": m.get("variantUrn")})
 
         views.append(View(kind="table", title="MaveDB measurements",
                           caption="Each row is one assay (score set). The class comes from the assay's calibration; "
                                   "PS3/BS3 with a strength is the evidence that calibration supports.",
                           data={"columns": ["Assay", "Match", "Nucleotide", "Protein", "Score", "Class", "Evidence"], "rows": table}))
-        for (kind, m), detail in list(zip(rows, details))[:HIST_SETS]:
-            if isinstance(detail, BaseException) or score_of(m) is None:
-                continue
-            dist = await self._scores(http, (m.get("scoreSet") or {})["urn"])
-            if len(dist) < 10:
-                continue
+        # One distribution chart, for the first assay that measured this variant itself.
+        first = next(((k, m) for k, m in rows if k == "this variant" and score_of(m) is not None), None)
+        dist = await self._scores(http, first[1]["scoreSetUrn"]) if first else []
+        if first and len(dist) >= 10:
+            kind, m = first
             x, counts = histogram(dist)
-            calibration = primary_calibration(detail.get("scoreCalibrations") or [])
-            ranges = "; ".join(f"{fc.get('label')}: {fc.get('range')}" for fc in (calibration or {}).get("functionalClassifications") or [])
-            views.append(View(kind="chart", title=f"Where it falls: {(m.get('scoreSet') or {}).get('title')}",
+            fc = inline_class(m.get("classification"), None)
+            views.append(View(kind="chart", title=f"Where it falls: {m.get('scoreSetTitle') or m.get('scoreSetUrn')}",
                               caption=f"Distribution of all {len(dist)} scores in this assay; the variant's score marked."
-                                      + (f" Calibrated ranges: {ranges}." if ranges else ""),
+                                      + (f" Its class, {fc['label']}, covers scores {fc['range']}." if fc and fc.get("range") else ""),
                               data={"x_label": "functional score", "y_label": "variants",
                                     "series": [{"name": "variants", "x": x, "y": counts}], "mark_x": score_of(m)}))
 
         summary = f"MaveDB ({caid}): " + "; ".join(parts) + "." if parts else f"MaveDB ({caid}): measured but no scores returned."
         links = [link] + [f"https://mavedb.org/score-sets/{s['urn']}" for s in data_sets[:3]]
         return self.ok(self.evidence(summary, {"clingen_allele_id": caid, "score_sets": data_sets}, links, scores, views))
-
-    @staticmethod
-    async def _score_set(http: httpx.AsyncClient, urn: str) -> Dict[str, Any]:
-        r = await http.get(f"{MAVEDB_API}/score-sets/{urn}")
-        r.raise_for_status()
-        return r.json()
 
     @staticmethod
     async def _scores(http: httpx.AsyncClient, urn: str) -> List[float]:

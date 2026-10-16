@@ -10,6 +10,7 @@ import { InfoTip, Term } from './Explain'
 import { CnvSummary, fmtPoints } from './Cnv'
 import { RepeatSummaryCard } from './Repeat'
 import { GenomeLinks } from './GenomeLinks'
+import { fmtDate, StaleMark, StoredPanel } from './Curation'
 import { explain } from './glossary'
 import { annotatedVcfUrl, reportUrl } from './api'
 import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, LiteratureQuery, NormalizedVariant, Score, VariantResult } from './api'
@@ -37,7 +38,7 @@ const STANCE_LABEL: Record<NonNullable<LiteratureOpinion['stance']>, [string, Di
 
 function Chip({ direction, children }: { direction?: Direction | null; children: ReactNode }) {
   if (!direction) return <span className="text-xs text-muted-foreground">–</span>
-  return <span className={`inline-block whitespace-nowrap rounded px-1.5 py-0.5 text-xs ${DIRECTION_STYLE[direction]}`}>{children}</span>
+  return <span className={`inline-block whitespace-nowrap rounded-xs px-1.5 py-0.5 text-xs ${DIRECTION_STYLE[direction]}`}>{children}</span>
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -181,10 +182,16 @@ function ResultHeader({ r, report }: { r: VariantResult; report?: string }) {
       </div>
       {r.acmg && (
         <div className="flex max-w-[14rem] flex-col items-end gap-1 text-right">
-          <span className={`whitespace-nowrap rounded-full px-3 py-1 text-sm font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>
+          <span className={`whitespace-nowrap rounded-xs px-3 py-1 text-sm font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>
             {r.acmg.classification}
             <InfoTip inherit text={explain(r.acmg.classification)} label={`About ${r.acmg.classification}`} />
           </span>
+          {!!r.acmg.manual_count && r.acmg.auto && (
+            <span className="text-xs text-sky-700 dark:text-sky-400"
+              title="The class counts clinical evidence a curator added (marked manual under ACMG criteria).">
+              With clinical evidence · rules alone: {r.acmg.auto.rules_classification ?? r.acmg.auto.classification}
+            </span>
+          )}
           {r.acmg.classified_by === 'clinvar_expert' && (
             <span className="text-xs text-muted-foreground"
               title="A ClinGen expert panel (3 stars) or practice guideline (4 stars) in ClinVar has classified this variant with the full evidence, so its class is given. The criteria below are the rules' own.">
@@ -214,7 +221,7 @@ function ClinVarLine({ c }: { c: ClinVarCall }) {
       href={`https://www.ncbi.nlm.nih.gov/clinvar/variation/${c.id}/`}
       target="_blank"
       rel="noreferrer"
-      className={`text-xs underline-offset-2 hover:underline ${differs ? 'rounded bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'text-muted-foreground'}`}
+      className={`text-xs underline-offset-2 hover:underline ${differs ? 'rounded-xs bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'text-muted-foreground'}`}
       title={c.review_status ?? undefined}
     >
       ClinVar: {c.classification} <span aria-label={`${c.stars} stars`}>{'★'.repeat(c.stars) || 'no stars'}</span>
@@ -239,7 +246,7 @@ function LovdLine({ c }: { c: LovdCall }) {
   ].join('\n')
   return (
     <a href={c.source?.url ?? undefined} target="_blank" rel="noreferrer" title={title}
-      className={`text-xs underline-offset-2 hover:underline ${c.consensus === 'conflicting' ? 'rounded bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'text-muted-foreground'}`}>
+      className={`text-xs underline-offset-2 hover:underline ${c.consensus === 'conflicting' ? 'rounded-xs bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'text-muted-foreground'}`}>
       LOVD: {text} <span className="whitespace-nowrap">({c.entries} entr{c.entries === 1 ? 'y' : 'ies'})</span>
       {c.consensus === 'conflicting' && ' · conflicting'}
     </a>
@@ -335,7 +342,7 @@ function Pending({ results, pending }: { results: VariantResult[]; pending: Norm
   return (
     <>
       {pending.filter((v) => !done.has(v.variant_id)).map((v) => (
-        <section key={v.build_variant_id} className="rounded-xl border border-dashed p-4">
+        <section key={v.build_variant_id} className="rounded-lg border border-dashed p-4">
           <VariantHeader v={v} />
           <p className="mt-2 text-xs text-muted-foreground">Waiting for interpretation<Dots /></p>
         </section>
@@ -400,7 +407,7 @@ function cnvRange(lo?: number | null, hi?: number | null, at?: number) {
 function EvidenceSummary({ r }: { r: VariantResult }) {
   if (r.acmg?.framework === 'cnv' || r.acmg?.framework === 'sv') return <CnvSummary r={r} />
   if (r.acmg?.framework === 'tr') return <RepeatSummaryCard r={r} />
-  const criteria = (r.acmg?.criteria ?? []).map((c) => criterionPoints(c.code, c.strength))
+  const criteria = (r.acmg?.criteria ?? []).map((c) => ({ ...criterionPoints(c.code, c.strength), manual: !!c.manual }))
   const total = criteria.reduce((sum, c) => sum + c.points, 0)
   const standAlone = criteria.some((c) => c.strength === 'stand_alone' && c.benign)
   const toward = (benign: boolean) => criteria.filter((c) => c.benign === benign).sort((a, b) => Math.abs(b.points) - Math.abs(a.points))
@@ -421,10 +428,11 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
 
   const chips = (list: ReturnType<typeof toward>) => list.length
     ? list.map((c) => (
-      <span key={c.code} className={`inline-flex items-baseline gap-1 rounded px-1.5 py-0.5 text-xs ${DIRECTION_STYLE[c.benign ? 'benign' : 'pathogenic']}`}>
+      <span key={c.code} className={`inline-flex items-baseline gap-1 rounded-xs px-1.5 py-0.5 text-xs ${DIRECTION_STYLE[c.benign ? 'benign' : 'pathogenic']}`}>
         <Term>{c.code}</Term>
         <span className="opacity-80">{STRENGTH_LABEL[c.strength] ?? c.strength}</span>
         <span className="font-mono tabular-nums">{c.points > 0 ? `+${c.points}` : c.points}</span>
+        {c.manual && <span title="Clinical evidence added by a curator">✎</span>}
       </span>
     ))
     : <span className="text-xs text-muted-foreground">none</span>
@@ -466,14 +474,14 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
         <>
           {table5 ? (
           <div className="space-y-1" aria-hidden>
-            <div className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full">
+            <div className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-xs">
               {CLASS_STEPS.map(([label, , color]) => (
                 <div key={label} className={`h-full flex-1 ${color}`} />
               ))}
             </div>
             <div className="relative h-3">
               {step >= 0 && (
-                <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card"
+                <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-[1px] bg-foreground ring-2 ring-card"
                   style={{ left: `${(step + 0.5) * 20}%` }} />
               )}
               {CLASS_STEPS.map(([label], i) => (
@@ -484,14 +492,14 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
           </div>
           ) : (
           <div className="space-y-1" aria-hidden>
-            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-muted">
+            <div className="relative h-2.5 w-full overflow-hidden rounded-xs bg-muted">
               {ZONES.map(([label, lo, hi, color]) => (
                 <div key={label} className={`absolute inset-y-0 ${color}`} style={{ left: `${pct(lo)}%`, width: `${pct(hi) - pct(lo)}%` }} />
               ))}
               <div className="absolute inset-y-0 w-px bg-foreground/40" style={{ left: `${pct(0)}%` }} />
             </div>
             <div className="relative h-3">
-              <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card" style={{ left: `${pct(total)}%` }} />
+              <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-[1px] bg-foreground ring-2 ring-card" style={{ left: `${pct(total)}%` }} />
               {ZONES.map(([label, lo, hi]) => (
                 <span key={label} className="absolute -translate-x-1/2 text-[10px] text-muted-foreground" style={{ left: `${(pct(lo) + pct(hi)) / 2}%` }}>{label}</span>
               ))}
@@ -641,12 +649,17 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
       </p>
       <ul className="space-y-1 text-sm">
         {r.acmg.criteria.map((c) => (
-          <li key={c.code + c.rationale} className="flex gap-2">
+          <li key={c.code + c.rationale + (c.manual ? 'm' : '')} className="flex gap-2">
             <span className="w-36 shrink-0 font-mono text-xs pt-0.5">
               <Term>{c.code}</Term>{c.points != null ? ` (${fmtPoints(c.points)})` : c.strength ? ` (${c.strength.replace('_', ' ')})` : ''}
+              {c.manual && (
+                <span className="ml-1 rounded-xs border border-sky-600/40 bg-sky-100 px-1 font-sans text-[10px] text-sky-900 dark:bg-sky-950 dark:text-sky-200"
+                  title="Clinical evidence added by a curator">manual</span>
+              )}
             </span>
             <span className="space-y-0.5">
               <span className="block">{c.rationale}</span>
+              {c.manual && c.added_at && <span className="block text-xs text-muted-foreground">Added {fmtDate(c.added_at)}</span>}
               {(c.source || c.ref) && (
                 <span className="block text-xs text-muted-foreground">
                   {c.source && <>From {c.source}</>}{c.source && c.ref && ' · '}{c.ref}
@@ -660,6 +673,17 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
           </li>
         ))}
         {!r.acmg.criteria.length && <li className="text-muted-foreground">No criteria met.</li>}
+        {(r.acmg.replaced ?? []).map((c) => (
+          <li key={`replaced-${c.code}`} className="flex gap-2 opacity-60">
+            <span className="w-36 shrink-0 font-mono text-xs pt-0.5 line-through">
+              {c.code}{c.points != null ? ` (${fmtPoints(c.points)})` : c.strength ? ` (${c.strength.replace('_', ' ')})` : ''}
+            </span>
+            <span className="space-y-0.5">
+              <span className="block">{c.rationale}</span>
+              <span className="block text-xs text-muted-foreground">Applied by the rules, not counted: the curator's {c.code} replaces it.</span>
+            </span>
+          </li>
+        ))}
       </ul>
       {(r.acmg.notes ?? []).map((n) => <p key={n} className="text-xs text-muted-foreground"><LongText text={n} /></p>)}
       <Markdown text={r.acmg.rationale} className="text-xs text-muted-foreground" />
@@ -671,9 +695,10 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
 // score against its threshold, what the papers say, what the model concluded,
 // the report, and (collapsed) every step the job took. A VCF first shows a ranked
 // list; clicking a variant opens its full result.
-export function ScoreView({ results, pending, events, ruleSet, selected, onSelect, onRerun, jobId }: {
+export function ScoreView({ results, pending, events, ruleSet, selected, onSelect, onRerun, onRefresh, onCurated, jobId }: {
   results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[]; ruleSet: RuleSet
   selected: string | null; onSelect: (variantId: string | null) => void; onRerun?: Rerun; jobId?: string | null
+  onRefresh?: (variantId: string) => void; onCurated?: (r: VariantResult) => void
 }) {
   // Show the assessment for the rule set picked in the sidebar (older saved jobs only have the default one).
   const shown = results.map((r) => ({ ...r, acmg: r.acmg_by_framework?.[ruleSet] ?? r.acmg }))
@@ -683,7 +708,7 @@ export function ScoreView({ results, pending, events, ruleSet, selected, onSelec
   return (
     <div className="space-y-4">
       {bulk && !open && notices.map((e, i) => (
-        <Dismissible key={i} role="alert" className="rounded-md bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+        <Dismissible key={i} role="alert" className="rounded-lg bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
           <LongText text={e.message as string} />
         </Dismissible>
       ))}
@@ -696,13 +721,13 @@ export function ScoreView({ results, pending, events, ruleSet, selected, onSelec
         vcf={jobId && results.length > 0 && events.some((e) => e.type === 'vcf_parsed') ? annotatedVcfUrl(jobId, ruleSet) : undefined} />}
       {(bulk ? (open ? [open] : []) : shown).length > 0 && (
         <CollapseGroup label="score sections">{(bulk ? (open ? [open] : []) : shown).map((r) => (
-          <VariantSection key={r.variant.build_variant_id} r={r} onRerun={onRerun}
+          <VariantSection key={r.variant.build_variant_id} r={r} onRerun={onRerun} onRefresh={onRefresh} onCurated={onCurated}
             report={jobId ? reportUrl(jobId, r.variant.variant_id, ruleSet) : undefined} />
         ))}</CollapseGroup>
       )}
       {!bulk && <Pending results={results} pending={pending} />}
       {events.length > 0 && !open && (
-        <details className="rounded-xl border p-4" open={!results.length && !bulk}>
+        <details className="rounded-lg border p-4" open={!results.length && !bulk}>
           <summary className="cursor-pointer text-sm font-medium">Steps ({events.length})</summary>
           <div className="mt-3"><StepList events={events} /></div>
         </details>
@@ -739,7 +764,7 @@ function FailedTools({ r, onRerun }: { r: VariantResult; onRerun?: Rerun }) {
     }
   }
   return (
-    <Dismissible role="alert" className="space-y-1.5 rounded-md bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+    <Dismissible role="alert" className="space-y-1.5 rounded-lg bg-amber-100 px-3 py-2 pr-8 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium">
           {failed.length === 1 ? 'One tool' : `${failed.length} tools`} failed, so the class may miss evidence.
@@ -769,10 +794,13 @@ function FailedTools({ r, onRerun }: { r: VariantResult; onRerun?: Rerun }) {
   )
 }
 
-function VariantSection({ r, onRerun, report }: { r: VariantResult; onRerun?: Rerun; report?: string }) {
+function VariantSection({ r, onRerun, onRefresh, onCurated, report }: {
+  r: VariantResult; onRerun?: Rerun; onRefresh?: (variantId: string) => void; onCurated?: (r: VariantResult) => void; report?: string
+}) {
   return (
-    <section className="min-w-0 break-words rounded-xl border bg-card p-4 space-y-5">
+    <section className="min-w-0 break-words rounded-lg border bg-card p-4 space-y-5">
       <ResultHeader r={r} report={report} />
+      <StoredPanel r={r} onRerun={onRefresh} onCurated={onCurated} />
       <FailedTools r={r} onRerun={onRerun} />
       <EvidenceSummary r={r} />
       <Section title="Scores">
@@ -854,14 +882,14 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
   const finished = events.some((e) => e.type === 'job_finished')
   const counts = CLASS_RANK.map((c) => [c, results.filter((r) => r.acmg?.classification === c).length] as const).filter(([, n]) => n)
   return (
-    <section className="rounded-xl border bg-card" aria-label="Variants">
+    <section className="rounded-lg border bg-card" aria-label="Variants">
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b px-4 py-3">
         <h3 className="text-sm font-medium">
           {results.length} of {pending.length || results.length} variants interpreted
         </h3>
         <span className="flex flex-wrap gap-1.5 text-xs">
           {counts.map(([c, n]) => (
-            <span key={c} className={`rounded-full px-2 py-0.5 ${CLASS_STYLE[c] ?? 'border'}`}>{CLASS_SHORT[c]} {n}</span>
+            <span key={c} className={`rounded-xs px-2 py-0.5 ${CLASS_STYLE[c] ?? 'border'}`}>{CLASS_SHORT[c]} {n}</span>
           ))}
           {vcf && <VcfLink href={vcf} />}
         </span>
@@ -895,9 +923,12 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
                     </span>
                   </td>
                   <td className="px-2 py-2">
+                    <span className="inline-flex items-center gap-1">
                     {r.acmg
-                      ? <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>{r.acmg.classification}</span>
+                      ? <span className={`whitespace-nowrap rounded-xs px-2 py-0.5 text-xs font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>{r.acmg.classification}</span>
                       : <span className="text-xs text-muted-foreground">–</span>}
+                    {r.database && <StaleMark info={r.database} />}
+                    </span>
                     {!!r.failed_tools?.length && (
                       <span className="ml-1.5 whitespace-nowrap text-xs text-amber-700 dark:text-amber-400"
                         title={`Failed: ${r.failed_tools.map((f) => toolLabel(f.skill)).join(', ')}`}>
@@ -975,7 +1006,9 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
     case 'notice':
       return { title: e.message as string, tone: 'muted' }
     case 'variant_result':
-      return { title: `Done with ${shortSeq(e.variant_id as string)}` }
+      return { title: e.from_database ? `${shortSeq(e.variant_id as string)} taken from the variant database` : `Done with ${shortSeq(e.variant_id as string)}` }
+    case 'variant_from_database':
+      return { title: `${shortSeq(e.variant_id as string)} is in the variant database (annotated ${fmtDate(e.updated_at as number)}${e.stale ? ', out of date' : ''}); no service called` }
     case 'job_error':
       return { title: 'Job failed', detail: e.error as string, tone: 'error' }
     case 'variant_rescored': {

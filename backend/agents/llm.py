@@ -6,9 +6,9 @@ Agents talk to `LLMClient.complete()` with provider-neutral messages:
     {"role": "assistant", "content": "...", "tool_calls": [ToolCall, ...], "raw": ...}
     {"role": "tool", "tool_call_id": "...", "name": "...", "content": "...", "is_error": False}
 
-Two adapters cover the field: AnthropicClient (Messages API) and OpenAIClient
-(Chat Completions), which also reaches local servers such as Ollama, vLLM,
-llama.cpp and LM Studio through `base_url`.
+One adapter, OpenAIClient (Chat Completions), covers both supported providers:
+the OpenAI API and a local OpenAI-compatible server (Ollama, LM Studio, vLLM,
+llama.cpp) reached through `base_url`.
 """
 
 import json
@@ -53,12 +53,14 @@ class LLMClient:
 def profile_problem(profile: Dict[str, Any]) -> Optional[str]:
     """Why this profile cannot be used right now, or None."""
     provider = profile.get("provider")
-    if provider not in {"anthropic", "openai"}:
-        return f"unknown provider '{provider}'"
+    if provider not in {"openai", "local"}:
+        return f"unknown provider '{provider}' (use the OpenAI API or a local LLM)"
     if not profile.get("model"):
         return "no model set"
-    if not profile.get("api_key") and (provider == "anthropic" or not profile.get("base_url")):
+    if provider == "openai" and not profile.get("api_key"):
         return f"missing API key ({profile.get('api_key_secret')})"
+    if provider == "local" and not profile.get("base_url"):
+        return "no base URL set for the local server"
     return None
 
 
@@ -67,86 +69,34 @@ def make_client(profile_name: str) -> LLMClient:
     problem = profile_problem(profile)
     if problem:
         raise LLMError(f"LLM profile '{profile_name}': {problem}")
-    if profile["provider"] == "anthropic":
-        return AnthropicClient(profile)
     return OpenAIClient(profile)
 
 
-# ---------------------------------------------------------------------------
-# Anthropic
-# ---------------------------------------------------------------------------
-
-
-class AnthropicClient(LLMClient):
-    def __init__(self, profile: Dict[str, Any]):
-        import anthropic
-
-        self.profile = profile
-        self.client = anthropic.AsyncAnthropic(api_key=profile["api_key"], base_url=profile.get("base_url") or None,
-                                             http_client=request_log.sdk_http_client(anthropic))
-
-    def _messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for m in messages:
-            if m["role"] == "assistant":
-                if m.get("raw") is not None:
-                    content = m["raw"]
-                else:
-                    content = ([{"type": "text", "text": m["content"]}] if m.get("content") else []) + [
-                        {"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments} for c in m.get("tool_calls", [])
-                    ]
-                out.append({"role": "assistant", "content": content})
-                continue
-            if m["role"] == "tool":
-                block = {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}
-                if m.get("is_error"):
-                    block["is_error"] = True
-            else:
-                block = {"type": "text", "text": m["content"]}
-            # Tool results and any follow-up text go back together in one user turn.
-            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
-                out[-1]["content"].append(block)
-            else:
-                out.append({"role": "user", "content": [block]})
-        return out
-
-    async def complete(self, system, messages, tools, want_json=False) -> LLMReply:
-        extra_body: Dict[str, Any] = {}
-        extra_headers: Dict[str, str] = {}
-        if self.profile.get("effort"):
-            extra_body["output_config"] = {"effort": self.profile["effort"]}
-        if self.profile.get("fallbacks", True) and not self.profile.get("base_url"):
-            # Server-side fallback: if a safety classifier declines, the API retries on another model.
-            extra_headers["anthropic-beta"] = "server-side-fallback-2026-07-01"
-            extra_body["fallbacks"] = "default"
-        kwargs: Dict[str, Any] = {}
-        if tools:
-            kwargs["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
-        start = time.monotonic()
-        try:
-            response = await self.client.messages.create(
-                model=self.profile["model"],
-                max_tokens=int(self.profile.get("max_tokens", 16000)),
-                system=system,
-                messages=self._messages(messages),
-                extra_body=extra_body or None,
-                extra_headers=extra_headers or None,
-                **kwargs,
-            )
-        except Exception as exc:
-            request_log.log_sdk_failure(exc, f"{self.client.base_url}v1/messages", start)
-            raise
-        if response.stop_reason == "refusal":
-            raise LLMError("the model declined this request")
-        text = "".join(b.text for b in response.content if b.type == "text")
-        calls = [ToolCall(id=b.id, name=b.name, arguments=dict(b.input or {})) for b in response.content if b.type == "tool_use"]
-        raw = [b.model_dump(exclude_none=True) for b in response.content]
-        usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
-        return LLMReply(text=text, tool_calls=calls, raw=raw, usage=usage)
+async def check_connection(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Ask the server which models it serves and send the model a one-word prompt.
+    Returns {"ok", "error", "models", "reply"}; never raises."""
+    problem = profile_problem(profile)
+    if problem:
+        return {"ok": False, "error": problem, "models": [], "reply": ""}
+    client = OpenAIClient(profile)
+    models: List[str] = []
+    try:
+        page = await client.client.models.list()
+        models = sorted(m.id for m in page.data)
+    except Exception:  # not every local server lists models; the prompt below decides
+        pass
+    try:
+        reply = await client.complete("Answer with one word.", [{"role": "user", "content": "Say OK."}], [])
+    except Exception as exc:
+        hint = ""
+        if models and profile.get("model") not in models:
+            hint = f" The server has: {', '.join(models[:20])}."
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500] + hint, "models": models, "reply": ""}
+    return {"ok": True, "error": None, "models": models, "reply": reply.text.strip()[:200]}
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-compatible (OpenAI, Ollama, vLLM, llama.cpp, LM Studio, ...)
+# OpenAI API and local OpenAI-compatible servers (Ollama, LM Studio, vLLM, llama.cpp)
 # ---------------------------------------------------------------------------
 
 _JSON_BLOCK = re.compile(r"\{.*\}", re.DOTALL)
@@ -180,7 +130,10 @@ class OpenAIClient(LLMClient):
         import openai
 
         self.profile = profile
-        self.client = openai.AsyncOpenAI(api_key=profile.get("api_key") or "not-needed", base_url=profile.get("base_url") or None,
+        # The OpenAI profile always talks to api.openai.com; a local server needs its base URL and rarely a key.
+        base_url = profile.get("base_url") if profile.get("provider") == "local" else None
+        self.client = openai.AsyncOpenAI(api_key=profile.get("api_key") or "not-needed", base_url=base_url or None,
+                                         timeout=float(profile.get("timeout", 300)), max_retries=1,
                                          http_client=request_log.sdk_http_client(openai))
 
     def _messages(self, system: str, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -207,7 +160,11 @@ class OpenAIClient(LLMClient):
         elif want_json and self.profile.get("json_mode"):
             kwargs["response_format"] = {"type": "json_object"}
         if self.profile.get("max_tokens"):
-            kwargs["max_tokens"] = int(self.profile["max_tokens"])
+            # OpenAI's newer models reject max_tokens; local servers mostly know only max_tokens.
+            key = "max_completion_tokens" if self.profile.get("provider") == "openai" else "max_tokens"
+            kwargs[key] = int(self.profile["max_tokens"])
+        if self.profile.get("effort") and self.profile.get("provider") == "openai":
+            kwargs["reasoning_effort"] = self.profile["effort"]
         start = time.monotonic()
         try:
             response = await self.client.chat.completions.create(

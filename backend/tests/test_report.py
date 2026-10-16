@@ -112,7 +112,7 @@ class ReportTests(unittest.TestCase):
         import main
 
         with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), TestClient(main.app) as client:
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "NM_007294.4:c.5000C>T"}).json()["job_id"]
             for _ in range(200):
                 if client.get(f"/jobs/{job_id}").json()["status"] != "running":

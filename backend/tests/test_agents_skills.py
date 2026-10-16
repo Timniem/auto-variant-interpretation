@@ -17,10 +17,11 @@ os.environ["VARIANT_INTERPRETER_SETTINGS_PATH"] = os.path.join(tempfile.mkdtemp(
 
 from agents import chain as chain_mod  # noqa: E402
 from agents import runner as runner_mod  # noqa: E402
-from agents.llm import AnthropicClient, LLMReply, OpenAIClient, ToolCall, text_tool_calls  # noqa: E402
+from agents.llm import LLMReply, OpenAIClient, ToolCall, profile_problem, text_tool_calls  # noqa: E402
 from normalization import NormalizedVariant  # noqa: E402
 from services.acmg_scorer import classify, classify_points  # noqa: E402
 from skills import CaseContext, registry  # noqa: E402
+import variant_db  # noqa: E402
 
 BRCA1 = NormalizedVariant(chrom="17", pos=43045712, ref="G", alt="A", build="GRCh38",
                           input="17-43045712-G-A", input_format="vcf", left_aligned=True)
@@ -231,14 +232,17 @@ MONARCH_BRCA1 = {"limit": 50, "offset": 0, "total": 2, "items": [
 ALLELE_REGISTRY = {"@id": "http://reg.genome.network/allele/CA000213", "type": "nucleotide"}
 SGE_URN = "urn:mavedb:00000097-0-1"
 DMS_URN = "urn:mavedb:00000003-a-1"
-MAVEDB_LOOKUP = [{"clingenAlleleId": "CA000213",
-                  "exactMatch": {"clingenAlleleId": "CA000213", "variantEffectMeasurements": [
-                      {"urn": f"{SGE_URN}#2001", "data": {"score_data": {"score": -2.1}}, "hgvsNt": "NM_007294.3:c.5000C>T",
-                       "hgvsPro": None, "scoreSet": {"urn": SGE_URN, "title": "BRCA1 saturation genome editing"}}]},
-                  "equivalentNt": [],
-                  "equivalentAa": [{"clingenAlleleId": "CA999999", "variantEffectMeasurements": [
-                      {"urn": f"{DMS_URN}#55", "data": {"score_data": {"score": 0.4}}, "hgvsNt": None, "hgvsPro": "p.Thr1667Ile",
-                       "scoreSet": {"urn": DMS_URN, "title": "BRCA1 BRCT homology-directed repair"}}]}]}]
+SGE_ABNORMAL = {"id": 1, "label": "Functionally abnormal", "functionalClassification": "abnormal", "range": [None, -1.328],
+                "inclusiveLowerBound": False, "inclusiveUpperBound": True,
+                "acmgClassification": {"criterion": "PS3", "evidenceStrength": "STRONG"}, "oddspathsRatio": 24.9}
+# GET /clingen-alleles/CA000213/measurements (MaveDB 2026.3.0): the direct measurement, then a protein-level one.
+MAVEDB_MEASUREMENTS = [
+    {"variantUrn": f"{SGE_URN}#2001", "score": -2.1, "assayLevel": "genomic", "relationship": "direct",
+     "assayLevelHgvs": "NM_007294.3:c.5000C>T", "scoreSetUrn": SGE_URN, "scoreSetTitle": "BRCA1 saturation genome editing",
+     "classification": SGE_ABNORMAL, "classificationIsResearchUseOnly": False, "isCurrent": True},
+    {"variantUrn": f"{DMS_URN}#55", "score": 0.4, "assayLevel": "protein", "relationship": "protein_consequence",
+     "assayLevelHgvs": "p.Thr1667Ile", "scoreSetUrn": DMS_URN, "scoreSetTitle": "BRCA1 BRCT homology-directed repair",
+     "classificationIsResearchUseOnly": False, "isCurrent": True}]
 MAVEDB_SGE = {"urn": SGE_URN, "title": "BRCA1 saturation genome editing", "scoreCalibrations": [
     {"title": "Research calibration", "researchUseOnly": True, "primary": False, "functionalClassifications": []},
     {"title": "Findlay 2018 thresholds", "researchUseOnly": False, "primary": True, "functionalClassifications": [
@@ -282,8 +286,8 @@ def fake_http(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=MONARCH_BRCA1 if "HGNC%3A1100" in url or "HGNC:1100" in url else {"items": []})
     if "reg.genome.network/allele" in url:
         return httpx.Response(200, json=ALLELE_REGISTRY)
-    if "api.mavedb.org/api/v1/variants/clingen-allele-id-lookups" in url:
-        return httpx.Response(200, json=MAVEDB_LOOKUP)
+    if "api.mavedb.org/api/v1/clingen-alleles/CA000213/measurements" in url:
+        return httpx.Response(200, json=MAVEDB_MEASUREMENTS)
     if f"api.mavedb.org/api/v1/score-sets/{SGE_URN}/scores" in url:
         return httpx.Response(200, text=MAVEDB_SGE_SCORES)
     if f"api.mavedb.org/api/v1/score-sets/{DMS_URN}/scores" in url:
@@ -545,7 +549,7 @@ class ChainTests(unittest.TestCase):
         async def emit(type_, data):
             events.append(type_)
 
-        with patched_http(), mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+        with patched_http(), mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
             result = run(chain_mod.run_chain(chain_mod.load_chain("default"), CaseContext(variant=BRCA1), emit))
         self.assertIn("llm_unavailable", events)
         self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")
@@ -572,18 +576,73 @@ class AdapterTests(unittest.TestCase):
             {"role": "user", "content": "answer now"},
         ]
 
-    def test_anthropic_messages_merge_tool_results_and_text(self):
-        client = AnthropicClient.__new__(AnthropicClient)
-        out = client._messages(self._history())
-        self.assertEqual([m["role"] for m in out], ["user", "assistant", "user"])
-        self.assertEqual([b["type"] for b in out[2]["content"]], ["tool_result", "text"])
-        self.assertEqual(out[1]["content"][0]["type"], "tool_use")
-
     def test_openai_messages(self):
         client = OpenAIClient.__new__(OpenAIClient)
         out = client._messages("sys", self._history())
         self.assertEqual([m["role"] for m in out], ["system", "user", "assistant", "tool", "user"])
         self.assertEqual(out[2]["tool_calls"][0]["function"]["name"], "gnomad")
+
+
+class LlmSettingsTests(unittest.TestCase):
+    """Only two providers: the OpenAI API and a local OpenAI-compatible server; "default" is the chosen one."""
+
+    def setUp(self):
+        import settings
+
+        self.settings = settings
+        d = tempfile.mkdtemp()
+        self.patches = [mock.patch.object(settings, "SETTINGS_PATH", __import__("pathlib").Path(d) / "settings.json"),
+                        mock.patch.object(settings, "KEY_PATH", __import__("pathlib").Path(d) / "secret.key"),
+                        mock.patch.dict(os.environ, {"OPENAI_API_KEY": "", "LLM_PROVIDER": "", "LLM_MODEL": "",
+                                                     "LLM_BASE_URL": "", "LLM_API_KEY": ""})]
+        for p in self.patches:
+            p.start()
+        settings._fernet_cache.clear()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.settings._fernet_cache.clear()
+
+    def test_default_follows_the_chosen_provider(self):
+        s = self.settings
+        self.assertEqual(s.llm_profile("default")["name"], "openai")
+        self.assertIn("OPENAI_API_KEY", profile_problem(s.llm_profile("default")))
+        s.save({"llm_provider": "local", "llm_profiles": {"local": {"model": "qwen3:8b", "base_url": "http://localhost:1234/v1/"}}})
+        profile = s.llm_profile("default")
+        self.assertEqual((profile["name"], profile["model"], profile["base_url"]), ("local", "qwen3:8b", "http://localhost:1234/v1"))
+        self.assertIsNone(profile_problem(profile))  # a local server needs no key
+        s.save({"llm_provider": "openai", "secrets": {"OPENAI_API_KEY": "sk-test"}})
+        self.assertIsNone(profile_problem(s.llm_profile("default")))
+        self.assertEqual(sorted(s.public_view()["llm_profiles"]), ["local", "openai"])
+
+    def test_other_providers_are_refused(self):
+        s = self.settings
+        with self.assertRaises(ValueError):
+            s.save({"llm_provider": "anthropic"})
+        with self.assertRaises(ValueError):
+            s.save({"llm_profiles": {"claude": {"model": "x"}}})
+        s.save({"llm_profiles": {"openai": {"provider": "anthropic", "api_key_secret": "X"}}})
+        self.assertEqual(s.llm_profile("openai")["provider"], "openai")
+        self.assertEqual(s.llm_profile("openai")["api_key_secret"], "OPENAI_API_KEY")
+
+    def test_old_default_profile_is_carried_over(self):
+        s = self.settings
+        s.SETTINGS_PATH.write_text(json.dumps({"llm_profiles": {"default": {
+            "provider": "openai", "model": "llama3.1", "base_url": "http://localhost:11434/v1"}}}))
+        profile = s.llm_profile("default")
+        self.assertEqual((profile["name"], profile["model"]), ("local", "llama3.1"))
+
+    def test_env_picks_the_provider(self):
+        with mock.patch.dict(os.environ, {"LLM_PROVIDER": "openai", "LLM_BASE_URL": "http://localhost:8000/v1"}):
+            profile = self.settings.llm_profile("default")
+        self.assertEqual((profile["name"], profile["base_url"]), ("local", "http://localhost:8000/v1"))
+
+    def test_openai_profile_always_talks_to_openai(self):
+        client = OpenAIClient({"provider": "openai", "model": "gpt-5", "api_key": "sk", "base_url": "http://x/v1"})
+        self.assertIn("api.openai.com", str(client.client.base_url))
+        local = OpenAIClient({"provider": "local", "model": "m", "base_url": "http://localhost:11434/v1"})
+        self.assertIn("localhost:11434", str(local.client.base_url))
 
 
 class JobsApiTests(unittest.TestCase):
@@ -594,7 +653,7 @@ class JobsApiTests(unittest.TestCase):
         import main
 
         with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), TestClient(main.app) as client:
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "NM_007294.4:c.5000C>T", "hpo_terms": ["HP:0003002"]}).json()["job_id"]
             for _ in range(100):
                 job = client.get(f"/jobs/{job_id}").json()
@@ -666,6 +725,7 @@ class JobsApiTests(unittest.TestCase):
         vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\n" + "".join(rows)
         for build in ("GRCh38", "GRCh37"):  # GRCh37 records are normalized several at a time; the bookkeeping is the same
             with self.subTest(build=build):
+                variant_db.db_path().unlink(missing_ok=True)  # not answered from the first build's run
                 async def no_batch(cases):
                     return None
 
@@ -703,7 +763,7 @@ class JobsApiTests(unittest.TestCase):
 
         with patched_http(), mock.patch.object(sys.modules[__name__], "fake_http", flaky), \
                 mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), TestClient(main.app) as client:
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "17-43045712-G-A"}).json()["job_id"]
             for _ in range(100):
                 job = client.get(f"/jobs/{job_id}").json()

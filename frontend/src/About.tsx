@@ -49,7 +49,7 @@ const SERVICES: { group: string; items: Service[] }[] = [
   {
     group: 'Literature summary',
     items: [
-      { name: 'The language model set in Settings (Anthropic, OpenAI, or a local server)', url: '', sent: 'Gene, variant notation and paper abstracts',
+      { name: 'The language model set in Settings (the OpenAI API or a local LLM)', url: '', sent: 'Gene, variant notation and paper abstracts',
         used: 'Reading the abstracts for case and segregation facts', note: 'A local model keeps this on your computer.' },
     ],
   },
@@ -69,7 +69,7 @@ export function AboutDialog() {
           <DialogDescription>Which outside services this app asks about your variants, and what for.</DialogDescription>
         </div>
         <div className="space-y-5 overflow-y-auto px-5 py-4 text-sm">
-          <section role="note" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+          <section role="note" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
             <p className="font-medium">Your variants are sent to these services</p>
             <p className="mt-1">
               To interpret a variant, the backend sends its position, alleles, HGVS description, gene, and for some tools the
@@ -98,7 +98,7 @@ export function AboutDialog() {
               <h3 className="font-medium">{g.group}</h3>
               <ul className="space-y-2">
                 {g.items.map((s) => (
-                  <li key={s.name} className="rounded-md border px-3 py-2">
+                  <li key={s.name} className="rounded-xs border px-3 py-2">
                     <div className="font-medium">
                       {s.url ? <a href={s.url} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">{s.name} ↗</a> : s.name}
                     </div>

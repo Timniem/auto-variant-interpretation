@@ -149,6 +149,19 @@ class MavedbTests(unittest.TestCase):
         self.assertEqual(chart["mark_x"], -2.1)
         self.assertIn("BRCA1 saturation genome editing: -2.1 (Functionally abnormal, PS3 strong)", ev.summary)
 
+    def test_one_mavedb_request_without_a_measurement_and_two_with(self):
+        real, seen = fx.fake_http, []
+
+        def counting(request):
+            if "mavedb.org" in str(request.url):
+                seen.append((request.method, request.url.path))
+            return real(request)
+
+        with mock.patch.object(fx, "fake_http", counting), patched_http():
+            run(registry.run("mavedb_functional", CaseContext(variant=BRCA1)))
+        self.assertEqual(seen, [("GET", "/api/v1/clingen-alleles/CA000213/measurements"),
+                                ("GET", f"/api/v1/score-sets/{fx.SGE_URN}/scores")])
+
     def test_helpers(self):
         self.assertEqual(genomic_hgvs("17", 43045712, "G", "A"), "NC_000017.11:g.43045712G>A")
         self.assertEqual(genomic_hgvs("17", 100, "GA", "GT"), "NC_000017.11:g.101A>T")  # trimmed to the SNV
@@ -163,8 +176,8 @@ class MavedbTests(unittest.TestCase):
         real = fx.fake_http
 
         def nothing(request):
-            if "clingen-allele-id-lookups" in str(request.url):
-                return httpx.Response(200, json=[{"clingenAlleleId": "CA000213", "exactMatch": None, "equivalentNt": [], "equivalentAa": []}])
+            if "/measurements" in str(request.url):
+                return httpx.Response(200, json=[])
             return real(request)
 
         with mock.patch.object(fx, "fake_http", nothing), patched_http():

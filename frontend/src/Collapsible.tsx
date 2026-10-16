@@ -25,7 +25,7 @@ export function CollapseGroup({ children, label }: { children: ReactNode; label:
   )
 }
 
-const BAR = 'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent'
+const BAR = 'inline-flex items-center gap-1 rounded-xs px-2 py-1 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent'
 
 // Open state that follows the group's "Collapse all / Expand all".
 export function useCollapsed(): [boolean, (open: boolean) => void] {
@@ -45,7 +45,7 @@ export function CollapsibleSection({ title, children }: { title: ReactNode; chil
   return (
     <div className="space-y-2">
       <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
-        className="flex w-full items-center gap-1.5 rounded text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        className="flex w-full items-center gap-1.5 rounded-xs text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <Chevron open={open} />
         {title}
       </button>

@@ -83,7 +83,7 @@ function OmimLink({ o, gene }: { o: OmimStatus; gene?: string }) {
   )
 }
 
-const LINK = 'inline-flex items-center rounded text-foreground opacity-70 transition hover:opacity-100 focus-visible:outline focus-visible:outline-2'
+const LINK = 'inline-flex items-center rounded-xs text-foreground opacity-70 transition hover:opacity-100 focus-visible:outline focus-visible:outline-2'
 
 export function GenomeLinks({ v, omim, gene }: { v: NormalizedVariant; omim?: OmimStatus; gene?: string }) {
   return (

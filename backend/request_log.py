@@ -112,7 +112,7 @@ def log_call(method: str, url: str, status: Optional[int], ms: float, retries: i
         return
     line = (f"{service or service_for(url):<16} {method.upper():<6} {status if status is not None else '-':<3} "
             f"{ms:7.0f} ms  retries={retries}")
-    if attempts and retries:
+    if attempts and (retries or attempts == ["cached"]):  # a cached answer was not sent to the service
         line += f" ({' > '.join(attempts)})"
     line += f"  {redact(url)}"
     if error:

@@ -131,6 +131,8 @@ export type AcmgCriterion = {
   ref?: string  // the guideline it follows
   departure?: string | null  // where and why it departs from that guideline
   sources?: CriterionSource[]  // the records behind it, with data release and access time
+  manual?: boolean  // added by a curator (backend services/manual_evidence.py)
+  added_at?: number | null
 }
 // A database record or paper a criterion rests on (backend services/acmg_rules.py _source).
 export type CriterionSource = { name: string; url?: string | null; version?: string | null; accessed?: string | null; title?: string | null }
@@ -155,7 +157,9 @@ export type RepeatSummary = {
   ranges: Record<'benign' | 'intermediate' | 'pathogenic', [number | null, number | null] | null>
   range_source?: string | null; population?: RepeatPopulation[]; ref_copies?: number | null
 }
-export type AcmgAssessment = { criteria: AcmgCriterion[]; rationale: string; classification: string; classified_by?: 'rules' | 'clinvar_expert'; rules_classification?: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet | 'cnv' | 'sv' | 'tr'; points?: number | null; repeat?: RepeatSummary | null; table5?: string; clinvar?: ClinVarCall | null; lovd?: LovdCall[] }
+export type AcmgAssessment = { auto?: { classification: string; rules_classification?: string; points?: number | null }; manual_count?: number
+  replaced?: AcmgCriterion[]  // rule-applied criteria a curator's criterion with the same code replaces (not counted)
+  criteria: AcmgCriterion[]; rationale: string; classification: string; classified_by?: 'rules' | 'clinvar_expert'; rules_classification?: string; notes?: string[]; source?: string; categories?: EvidenceCategory[]; framework?: RuleSet | 'cnv' | 'sv' | 'tr'; points?: number | null; repeat?: RepeatSummary | null; table5?: string; clinvar?: ClinVarCall | null; lovd?: LovdCall[] }
 
 // ClinVar's own classification of this variant: shown beside ours, not counted (ClinGen retired PP5/BP6).
 export type ClinVarCall = {
@@ -200,6 +204,30 @@ export type VariantResult = {
   errors: string[]
   usage: Record<string, number>
   failed_tools?: { skill: string; error: string | null }[]  // scoring tools that failed; they can be rerun
+  database?: StoredInfo  // the variant database's record of this variant (backend variant_db.py)
+}
+
+// Clinical evidence a curator added: an ACMG criterion (small variants) or CNV points (CNVs, SVs).
+export type CuratorEvidence = {
+  id?: number; code: string; strength?: string | null; points?: number | null; note: string; reference: string
+  created_at?: number; updated_at?: number
+}
+export type EvidenceKind = 'acmg' | 'points' | 'none'
+export type StoredInfo = {
+  created_at: number; updated_at: number; stale: boolean; stale_after_days: number; chain?: string; job_id?: string
+  comment: string; comment_updated_at: number | null; evidence: CuratorEvidence[]
+  reused?: boolean  // this job took the variant from the database instead of annotating it
+  evidence_kind?: EvidenceKind
+}
+// One row of the Variants tab.
+export type StoredVariant = StoredInfo & {
+  variant_id: string; build_variant_id: string; variant_type: 'SNV' | 'MNV' | 'Indel' | 'CNV' | 'SV' | 'Repeat'
+  sv_type?: string | null; gene?: string | null; hgvsc?: string | null; hgvsp?: string | null; consequence?: string | null
+  classification?: string | null; auto_classification?: string | null; classifications: Partial<Record<RuleSet, string | null>>
+  criteria: Partial<Record<string, string[]>>; clinvar?: { classification: string | null; stars: number; agreement?: string | null } | null
+  failed_tools: number; evidence_kind: EvidenceKind
+  genes: string[]  // protein-coding genes: all a CNV overlaps, those an SV cuts, else the variant's gene
+  length?: number | null  // CNVs and SVs: affected bases (insertions: inserted bases)
 }
 
 export type RerunResult = { variant_id: string; result: VariantResult; rerun: { skill: string; ok: boolean; error: string | null }[] }
@@ -244,8 +272,10 @@ export type Skill = {
   labels: Record<string, string>
 }
 
+export type LlmProvider = 'openai' | 'local'
+
 export type LlmProfile = {
-  provider: 'anthropic' | 'openai'
+  provider: LlmProvider
   model: string
   base_url?: string | null
   api_key_secret?: string | null
@@ -254,25 +284,32 @@ export type LlmProfile = {
 }
 
 export type Settings = {
-  llm_profiles: Record<string, LlmProfile>
+  llm_provider: LlmProvider  // which profile the chains use as "default"
+  llm_provider_env: LlmProvider | null  // set by LLM_PROVIDER in the backend environment
+  llm_profiles: Record<LlmProvider, LlmProfile>
   secrets: Record<string, boolean>
   max_vcf_variants_for_agents: number
   log_level: LogLevel
   log_level_env: string | null
   contact_email: string
   http_cache_hours: number
+  stale_after_days: number
   llm_status: Record<string, string | null>  // why a profile cannot be used, null when it can
 }
+
+export type LlmTest = { ok: boolean; error: string | null; models: string[]; reply: string }
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'OFF'
 
 export type SettingsUpdate = {
-  llm_profiles?: Record<string, Partial<LlmProfile>>
+  llm_provider?: LlmProvider
+  llm_profiles?: Partial<Record<LlmProvider, Partial<LlmProfile>>>
   secrets?: Record<string, string>
   max_vcf_variants_for_agents?: number
   log_level?: LogLevel
   contact_email?: string
   http_cache_hours?: number
+  stale_after_days?: number
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -327,9 +364,18 @@ export const api = {
     request<Record<string, string | null>>(`/jobs/${jobId}/tools?variant_id=${encodeURIComponent(variantId)}`),
   runTool: (jobId: string, name: string, variantId: string, args: Record<string, unknown>) =>
     request<SkillResult>(`/jobs/${jobId}/tools/${name}`, json({ variant_id: variantId, args })),
+  // The variant database (Variants tab)
+  variants: () => request<{ stale_after_days: number; variants: StoredVariant[] }>('/variants'),
+  saveCuration: (variantId: string, curation: { comment?: string; evidence?: CuratorEvidence[] }) =>
+    request<{ variant_id: string; result: VariantResult }>(`/variants/${encodeURIComponent(variantId)}/curation`, { ...json(curation), method: 'PUT' }),
+  deleteVariant: (variantId: string) => request<{ deleted: boolean }>(`/variants/${encodeURIComponent(variantId)}`, { method: 'DELETE' }),
+  rerunVariants: (variantIds: string[]) => request<{ job_id: string }>('/variants/rerun', json({ variant_ids: variantIds })),
+  openVariant: (variantId: string) => request<{ job_id: string }>(`/variants/${encodeURIComponent(variantId)}/open`, { method: 'POST' }),
   settings: () => request<Settings>('/settings'),
   saveSettings: (update: SettingsUpdate) =>
     request<Settings>('/settings', { ...json(update), method: 'PUT' }),
+  testLlm: (test: { provider: LlmProvider; model?: string; base_url?: string | null; api_key?: string }) =>
+    request<LlmTest>('/settings/llm-test', { ...json(test), method: 'POST' }),
   // Server-Sent Events for one job; returns a function that closes the stream.
   watchJob: (jobId: string, onEvent: (e: JobEvent) => void, onClose: () => void) => {
     const source = new EventSource(`${BASE}/jobs/${jobId}/events`)

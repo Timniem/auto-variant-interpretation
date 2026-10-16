@@ -87,7 +87,7 @@ export default function LollipopPlot({ data }: { data: Lollipop }) {
   }
 
   const btn = (on: boolean) =>
-    `rounded border px-2 py-0.5 text-xs ${on ? 'border-foreground bg-foreground text-background' : 'text-muted-foreground hover:text-foreground'}`
+    `rounded-xs border px-2 py-0.5 text-xs ${on ? 'border-foreground bg-foreground text-background' : 'text-muted-foreground hover:text-foreground'}`
   return (
     <div>
       {data.mark !== undefined && (

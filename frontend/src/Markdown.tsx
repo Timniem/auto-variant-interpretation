@@ -10,7 +10,7 @@ function inline(text: string, keyBase: string): ReactNode[] {
   return text.split(INLINE).filter(Boolean).map((part, i) => {
     const key = `${keyBase}-${i}`
     if (/^(\*\*|__)/.test(part) && part.length > 4) return <strong key={key}>{inline(part.slice(2, -2), key)}</strong>
-    if (part.startsWith('`')) return <code key={key} className="rounded bg-muted px-1 font-mono text-[0.9em]">{part.slice(1, -1)}</code>
+    if (part.startsWith('`')) return <code key={key} className="rounded-xs bg-muted px-1 font-mono text-[0.9em]">{part.slice(1, -1)}</code>
     if (part.startsWith('[')) {
       const m = part.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/)
       if (m && /^https?:\/\//.test(m[2])) {

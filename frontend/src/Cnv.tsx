@@ -52,7 +52,7 @@ export function CnvSummary({ r }: { r: VariantResult }) {
     const hit = criteria.filter((c) => codes.includes(c.code))
     return hit.length
       ? hit.map((c, i) => (
-        <span key={c.code + i} className={`inline-flex items-baseline gap-1 rounded px-1.5 py-0.5 text-xs ${CHIP[c.points > 0 ? 'pathogenic' : c.points < 0 ? 'benign' : 'neutral']}`}>
+        <span key={c.code + i} className={`inline-flex items-baseline gap-1 rounded-xs px-1.5 py-0.5 text-xs ${CHIP[c.points > 0 ? 'pathogenic' : c.points < 0 ? 'benign' : 'neutral']}`}>
           <Term>{c.code}</Term>
           <span className="font-mono tabular-nums">{fmtPoints(c.points)}</span>
         </span>
@@ -92,14 +92,14 @@ export function CnvSummary({ r }: { r: VariantResult }) {
         </p>
       )}
       <div className="space-y-1" aria-hidden>
-        <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-muted">
+        <div className="relative h-2.5 w-full overflow-hidden rounded-xs bg-muted">
           {ZONES.map(([label, lo, hi, color]) => (
             <div key={label} className={`absolute inset-y-0 ${color}`} style={{ left: `${pct(lo)}%`, width: `${pct(hi) - pct(lo)}%` }} />
           ))}
           <div className="absolute inset-y-0 w-px bg-foreground/40" style={{ left: `${pct(0)}%` }} />
         </div>
         <div className="relative h-3">
-          <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card" style={{ left: `${pct(total)}%` }} />
+          <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-[1px] bg-foreground ring-2 ring-card" style={{ left: `${pct(total)}%` }} />
           {ZONES.map(([label, lo, hi]) => (
             <span key={label} className="absolute -translate-x-1/2 text-[10px] text-muted-foreground" style={{ left: `${(pct(lo) + pct(hi)) / 2}%` }}>{label}</span>
           ))}

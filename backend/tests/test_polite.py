@@ -16,17 +16,32 @@ class RateTests(unittest.TestCase):
     def setUp(self):
         _polite._sent.clear()
 
-    def test_lovd_at_most_five_per_second(self):
+    def test_lovd_at_most_five_per_second_spread_out(self):
         waits = [_polite.real_reserve("databases.lovd.nl", now=100.0) for _ in range(11)]
-        self.assertEqual(waits[:5], [0.0] * 5)
-        self.assertEqual(waits[5:10], [1.0] * 5)
-        self.assertEqual(waits[10], 2.0)
+        gap = 1.0 * _polite.SPACING / 5
+        for i, w in enumerate(waits):
+            self.assertAlmostEqual(w, i * gap)
+        # Any 1-second window holds at most 5, with room to spare for network jitter.
+        self.assertGreater(waits[5] - waits[0], 1.0)
+
+    def test_per_minute_budget_allows_a_burst(self):
+        waits = [_polite.real_reserve("gnomad.broadinstitute.org", now=0.0) for _ in range(11)]
+        self.assertEqual(waits[:10], [0.0] * 10)
+        self.assertAlmostEqual(waits[10], 60.0 * _polite.SPACING)
+
+    def test_a_429_holds_the_whole_host(self):
+        _polite._blocked_until.clear()
+        _polite.back_off("eutils.ncbi.nlm.nih.gov", 2.0, now=50.0)
+        self.assertAlmostEqual(_polite.real_reserve("eutils.ncbi.nlm.nih.gov", now=50.5), 1.5)
+        self.assertEqual(_polite.real_reserve("databases.lovd.nl", now=50.5), 0.0)
+        _polite._blocked_until.clear()
 
     def test_per_service_limits(self):
         self.assertEqual(_polite.policy("databases.lovd.nl"), (5, 1.0))
         self.assertEqual(_polite.policy("grch37.rest.ensembl.org"), (15, 1.0))
         self.assertEqual(_polite.policy("gnomad.broadinstitute.org"), (10, 60.0))
         self.assertEqual(_polite.policy("api.genome.ucsc.edu"), (1, 1.0))
+        self.assertEqual(_polite.policy("api.mavedb.org"), (2, 1.0))
         self.assertEqual(_polite.policy("example.org"), _polite.DEFAULT_RATE)
         with mock.patch.object(_polite, "_has_ncbi_key", lambda: False):
             self.assertEqual(_polite.policy("eutils.ncbi.nlm.nih.gov"), (3, 1.0))

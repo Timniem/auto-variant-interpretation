@@ -355,8 +355,13 @@ to the services' published terms:
 - **Rate per host**, shared by all skills and jobs in the backend: LOVD 5 per second (its terms),
   NCBI E-utilities 3 per second (10 with `NCBI_API_KEY`), other NCBI services 3 per second, Ensembl
   REST 15 per second (55,000 per hour), gnomAD 10 per minute (it answers 429 above that), UCSC 1 per
-  second (its REST API terms), and 5 per second for services that publish no limit (UniProt,
-  EMBL-EBI, ClinGen, Monarch, MaveDB, TRExplorer). A request waits for its slot rather than being sent.
+  second (its REST API terms), MaveDB 2 per second (no published number, but it answers 429 and sheds
+  large downloads), and 5 per second for other services that publish no limit (UniProt, EMBL-EBI,
+  ClinGen, Monarch, TRExplorer). A request waits for its slot rather than being sent. Per-second limits
+  are spread out evenly with 15% to spare (3 per second leave at least 0.38 s apart), because the
+  service counts arrivals and the network bunches requests; per-minute budgets (gnomAD) allow a burst.
+  When a service answers 429, every request to it waits (its `Retry-After`, else 2 s), not only the
+  retried one. Cached answers show as `(cached)` in the request log; they were not sent.
 - **Cached answers**: a public service's answer, found (200) or not found (404), is kept for 4 hours
   in `backend/.local/http_cache.sqlite` and not asked again meanwhile (LOVD asks this for entries that
   do not exist). Settings > Public services changes the hours (0 turns it off). Errors are never
@@ -393,6 +398,42 @@ literature, the predictor scores and a filterable table of all sources. **Print 
 dialog with print styles, so you can save it as a PDF. **Sources CSV** and **Result JSON** download the data.
 Results scored before this change have no sources until they are rescored.
 
+### Variant database
+
+Every interpreted variant is stored with its annotations in a SQLite database
+(`backend/.local/variants.sqlite`, or `VARIANT_INTERPRETER_VARIANT_DB`; `variant_db.py`), one row per GRCh38
+variant. A variant asked about again, alone or in a VCF, is **taken from the database** instead of calling every
+service again (the steps say so, and the card reads "From the variant database"). Only variants run with the
+same chain are reused. On first start the database is filled once from the saved jobs in the history.
+
+- **Last update.** Each variant keeps when it was first and last annotated. In Settings (or at the top of the
+  Variants tab) you choose after how many days its annotations count as out of date (`stale_after_days`,
+  default 90; 0 turns it off); an out-of-date variant gets an **!** on its card and in the Variants tab.
+- **Rerun.** The card's Rerun button, or Rerun selected / Rerun out of date in the Variants tab, annotates the
+  variants again with every tool, the papers and the model, as a new job in the history
+  (`POST /variants/rerun` with `{"variant_ids": [...]}`; `POST /jobs` with `"force": true` does the same
+  for any input). Rerunning failed tools only, as before, also updates the database.
+- **Comment and clinical evidence.** The notepad-and-pencil button (on the card, and on each row of the Variants
+  tab) opens an editor for a free-text comment, shown on the card, and clinical evidence that boosts (or lowers)
+  the class: ACMG/AMP criteria with a strength for small variants (e.g. PS4 from your own probands, PP1 from
+  segregation, PS3 from a functional study), or ACMG/ClinGen CNV evidence items with points for CNVs and other
+  SVs (e.g. 4A +0.45). Tandem repeats take a comment only. The evidence is counted under every rule set and
+  marked **manual** (✎) on the card and in the criteria; the report lists it as from "Manual (curator)" and
+  the annotated VCF as `PS4_strong_manual`. A manual
+  criterion replaces a rule-applied one with the same code, and the card shows the rules' own class next to
+  it. A ClinVar expert-panel class still wins. Evidence and comment stay with the variant through reruns
+  (`services/manual_evidence.py`; `PUT /variants/{variant_id}/curation` with `{"comment": "...",
+  "evidence": [{"code": "PS4", "strength": "strong", "note": "...", "reference": "..."}]}`).
+- **Variants tab.** The third sidebar tab lists every stored variant with its type, gene, class (under the
+  rule set picked in the sidebar), ClinVar, date and notes. Filter on variant type, gene and class, search
+  gene, HGVS, position or comment text, and use the quick filters: Out of date, Clinical evidence, Comment,
+  Class changed (by clinical evidence), Tools failed and ClinVar differs. Click a variant to open its full
+  result without calling any service (`POST /variants/{variant_id}/open`); remove one with the bin
+  (`DELETE /variants/{variant_id}`). `GET /variants` returns the list.
+
+The stored results, tool outputs and comments are encrypted like the history (see Local use and data
+security); gene, HGVS, class and dates are kept readable for the filters.
+
 ### Annotated VCF
 
 **Annotated VCF** (above the variant list of a VCF job; not offered for single variants) downloads
@@ -408,10 +449,17 @@ its header and records unchanged, and these INFO fields added and declared in th
   `VI_CADD_PHRED`, `VI_gnomAD_v4_allele_frequency`, `VI_SpliceAI_max_delta_score`. Its type is Integer, Float or
   String depending on the values, and its description gives the threshold the tool was read against.
 
-All fields are `Number=A`: one value per ALT allele, `.` for an allele with no result (or a `*` allele). Spaces in
-text become `_`, and `;`, `=`, `,` and `%` are percent-encoded. Fields from an earlier run (`VI_*`) are replaced.
+- For CNVs, other SVs and tandem repeats: `VI_SV_GENES` (protein-coding genes overlapped, or at a breakpoint;
+  the first 100), `VI_SV_GENE_COUNT`, `VI_OMIM_MORBID_GENES`, `VI_REPEAT_LOCUS`, and each tool's one-line finding
+  (`VI_clingen_cnv_summary`, `VI_gnomad_sv_summary`, `VI_decipher_cnv_summary`, ...), since their evidence is
+  mostly overlaps rather than single scores. Their criteria carry points: `2A(+1)|3C(+0.9)`.
+
+All fields are `Number=A`: one value per ALT allele, `.` for an allele with no result (or a `*` allele). Text is plain
+ASCII (`≥` becomes `>=`), spaces become `_`, and `;`, `=`, `,` and `%` are percent-encoded. Fields from an earlier run (`VI_*`) are replaced.
 Only the records that were read are written (up to the 100-variant cap). VCF jobs saved before this change
-did not keep their records, so they get a GRCh38 VCF of their interpreted variants instead.
+did not keep their records, so they get a GRCh38 VCF of their interpreted variants instead (SVs as
+symbolic records with `SVTYPE`, `END` and `SVLEN`, tandem repeats as VCF 4.4 `<CNV:TR>` records with `RUS`/`RUC`,
+which the app reads back).
 
 ### Local use and data security
 
@@ -421,7 +469,7 @@ can open the app can change Settings and read saved results.
 
 API keys entered in Settings are stored encrypted in `backend/.local/settings.json`, and every saved job in
 `backend/.local/history/` (the variants, genes and results read from a VCF, and the file name) is encrypted
-the same way, with owner-only file permissions. The encryption key is `VARIANT_INTERPRETER_SECRET_KEY` (any passphrase) when
+the same way, as are the results, tool outputs, comments and evidence notes in the variant database, with owner-only file permissions. The encryption key is `VARIANT_INTERPRETER_SECRET_KEY` (any passphrase) when
 set, else `backend/.local/secret.key`, created on first start with owner-only permissions. Keys and jobs saved
 before encryption are encrypted on the next start; a job that can't be decrypted because the key changed is
 skipped. The uploaded VCF itself is not kept (a large upload passes through a temporary file that is removed after reading). This protects copied or backed-up files; anyone who
@@ -434,15 +482,17 @@ never keys; set the log level to Off or Warnings if that matters.
 
 The model only writes the literature summary: at most two sentences citing
 the PMIDs, plus each paper's stance. It sees only the annotation and the
-PubMed results, and is skipped when no paper was found. Agents name an LLM profile (`llm: default`). Profiles live in Settings in the
-sidebar, or in `backend/.env`:
+PubMed results, and is skipped when no paper was found. Two providers are supported, both through the
+OpenAI Chat Completions API. Pick one under Settings > Model (or `LLM_PROVIDER=openai|local` in
+`backend/.env`), then press Test connection: it sends the model a one-word prompt and lists the
+models a local server has. Chains ask for `llm: default`, which is the provider picked there.
 
-| Setup | API style | Model | Base URL | Key |
-|---|---|---|---|---|
-| Anthropic | anthropic | `claude-opus-5-5` | | `ANTHROPIC_API_KEY` |
-| OpenAI | openai | e.g. `gpt-5` | | `OPENAI_API_KEY` |
-| Ollama / local Gemma | openai | your local tag | `http://localhost:11434/v1` | none |
-| vLLM, llama.cpp, LM Studio | openai | served model name | that server's `/v1` URL | usually none |
+| Provider | Model | Server address | Key |
+|---|---|---|---|
+| OpenAI API | e.g. `gpt-5`, `gpt-5-mini` | (fixed: api.openai.com) | `OPENAI_API_KEY` |
+| Local LLM: Ollama | your local tag, e.g. `gemma4:e4b` | `http://localhost:11434/v1` | none |
+| Local LLM: LM Studio | the loaded model's name | `http://localhost:1234/v1` | none |
+| Local LLM: vLLM / llama.cpp | served model name | `http://localhost:8000/v1` / `:8080/v1` | `LOCAL_LLM_API_KEY` if the server asks |
 
 Without any model configured, a job still classifies the variant and lists
 the papers; only the summary is missing.
@@ -482,11 +532,14 @@ Three more run before the agents and also appear in the Toolbox. None needs a ke
   `pvs1_helper` and named in the PVS1 rationale. The ClinGen and Gene2Phenotype
   files are downloaded once and cached for a day.
 - `mavedb_functional`: looks the SNV up in the ClinGen Allele Registry, then
-  asks MaveDB for every assay that measured it (or the same amino-acid change),
-  and classifies the score with the assay's primary calibration. A calibrated
-  exact match carries the calibration's PS3 or BS3 strength; same-amino-acid
-  matches are context only. Shows where the score falls in the assay's
-  distribution.
+  asks MaveDB `GET /clingen-alleles/{CAid}/measurements` for every assay that
+  measured it (or, at protein level, the same amino-acid change), each with the
+  calibrated class MaveDB gives it. A calibrated exact match carries the
+  calibration's PS3 or BS3 strength (not research-use-only calibrations);
+  same-amino-acid matches are context only. Shows where the score falls in the
+  distribution of the first assay that measured the variant. One MaveDB request
+  per variant, two when it was measured. (MaveDB 2026.3.0 removed the old
+  `POST /variants/clingen-allele-id-lookups` on 15 Oct 2026; it answers 405.)
 - `pvs1_helper`: the ClinGen SVI PVS1 decision tree (Abou Tayoun et al. 2018)
   for stop-gained, frameshift, canonical splice and start-lost variants. It
   rebuilds the mutant coding sequence from the Ensembl transcript to find the

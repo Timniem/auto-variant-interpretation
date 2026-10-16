@@ -10,7 +10,7 @@ const Plot = createPlotlyComponent(Plotly)
 
 const REF_COLOR = '#999999'
 const ALT_COLOR = '#FF0C57'
-const TX_COLORS = ['#2a78d6', '#1baf7a', '#eda100', '#4a3aa7']
+const TX_COLORS = ['#889aafff']
 const LANE = 0.7 // vertical pitch of transcript lanes
 const EXON = 0.15 // half-height of a UTR exon box
 const CDS = 0.3 // half-height of a coding exon box
@@ -60,14 +60,14 @@ export default function GenomeTracksPlot({ data }: { data: GenomeTracks }) {
   const shapes: unknown[] = []
   const annotations: unknown[] = []
   const layout: Record<string, unknown> = {
-    height: 90 + 150 * tracks.length + (transcripts.length ? 40 + 28 * nLanes : 0),
-    margin: { l: 50, r: 16, t: 30, b: 40 },
+    height: 100 + 150 * tracks.length + (transcripts.length ? 40 + 28 * nLanes : 0),
+    margin: { l: 50, r: 16, t: 50, b: 40 },
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: 'rgba(0,0,0,0)',
     font: { color: fg, size: 11 },
     hovermode: 'x unified',
     showlegend: true,
-    legend: { orientation: 'h', x: 1, xanchor: 'right', y: 1, yanchor: 'bottom' },
+    legend: { orientation: 'h', x: 1, xanchor: 'right', y: 1.05, yanchor: 'bottom' },
     shapes,
     annotations,
   }
@@ -145,9 +145,9 @@ export default function GenomeTracksPlot({ data }: { data: GenomeTracks }) {
     <Plot
       data={traces}
       layout={layout}
-      config={{ displaylogo: false, responsive: true, displayModeBar: false }}
+      config={{ displaylogo: false, responsive: false, displayModeBar: false }}
       useResizeHandler
-      style={{ width: '100%' }}
+      style={{ width: '100%', height:'100%' }}
     />
   )
 }

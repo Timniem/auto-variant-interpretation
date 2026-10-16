@@ -42,10 +42,16 @@ POLICIES: Dict[str, Tuple[int, float, str]] = {
     "clinicalgenome.org": (5, 1.0, "ClinGen: no fixed limit published; kept moderate"),
     "reg.genome.network": (5, 1.0, "ClinGen Allele Registry: no fixed limit published; kept moderate"),
     "monarchinitiative.org": (5, 1.0, "Monarch: no fixed limit published; kept moderate"),
-    "mavedb.org": (5, 1.0, "MaveDB: no fixed limit published; kept moderate"),
+    "mavedb.org": (2, 1.0, "MaveDB: no fixed limit published, but it answers 429 when over it and sheds large CSV "
+                           "downloads (503 + Retry-After); kept low"),
     "broadinstitute.org": (5, 1.0, "Broad services (TRExplorer): no fixed limit published; kept moderate"),
 }
 DEFAULT_RATE = (5, 1.0)
+# Per-second limits are counted by the server when requests arrive, and network jitter bunches requests that left
+# evenly. So requests are spread out (no bursts) with 15% to spare: 3 per second leave at least 0.38 s apart.
+SPACING = 1.15
+# After a 429, the whole host waits this long (or its Retry-After) before the next request, from any skill.
+BACKOFF_SECONDS = 2.0
 # Not cached: LLMs, paid or keyed model APIs, and anything local.
 NO_CACHE = ("anthropic.com", "openai.com", "biohub.ai", "esmatlas.com", "alphagenome", "googleapis.com",
             "localhost", "127.0.0.1", "cloudfunctions.net")
@@ -55,6 +61,7 @@ CACHE_PATH = Path(__file__).resolve().parent.parent / ".local" / "http_cache.sql
 
 _lock = threading.Lock()
 _sent: Dict[str, Deque[float]] = {}
+_blocked_until: Dict[str, float] = {}
 # Seconds the running skill spent waiting for its turn; registry.run adds them to the skill's timeout, so
 # keeping to a service's rate never makes a skill time out.
 waited: contextvars.ContextVar[Optional[List[float]]] = contextvars.ContextVar("waited", default=None)
@@ -101,11 +108,25 @@ def reserve(host: str, now: Optional[float] = None) -> float:
     """Book the next free slot for this host; returns how many seconds to wait for it."""
     count, period = policy(host)
     now = time.monotonic() if now is None else now
+    host = host.lower()
     with _lock:
-        sent = _sent.setdefault(host.lower(), deque(maxlen=count))
-        slot = now if len(sent) < count else max(now, sent[0] + period)
+        sent = _sent.setdefault(host, deque(maxlen=count))
+        slot = max(now, _blocked_until.get(host, 0.0))
+        if period <= 1.0:  # evenly spaced, with room to spare
+            if sent:
+                slot = max(slot, sent[-1] + period * SPACING / count)
+        elif len(sent) >= count:  # a per-minute budget: bursts are fine, the window is what counts
+            slot = max(slot, sent[0] + period * SPACING)
         sent.append(slot)
         return slot - now
+
+
+def back_off(host: str, seconds: Optional[float] = None, now: Optional[float] = None) -> None:
+    """The host answered 429: hold every request to it for a while, not just the one that is retried."""
+    now = time.monotonic() if now is None else now
+    with _lock:
+        until = now + (BACKOFF_SECONDS if seconds is None else seconds)
+        _blocked_until[host.lower()] = max(_blocked_until.get(host.lower(), 0.0), until)
 
 
 def record_wait(seconds: float) -> None:

@@ -11,6 +11,7 @@ import { Dots } from "./Dots";
 import { Dismissible } from "./Dismissible";
 import { LongText, ScoreView, statusLine } from "./Results";
 import { ToolboxView } from "./Toolbox";
+import { VariantsView } from "./Variants";
 import { api, MAX_VCF_VARIANTS, RULE_SETS, type HistoryEntry, type JobEvent, type NormalizedVariant, type RuleSet, type VariantResult } from "./api";
 
 const RULE_SET_KEY = "interpreter-rule-set";
@@ -23,7 +24,7 @@ function storedRuleSet(): RuleSet {
   return "clingen";
 }
 
-type Mode = 'scores' | 'toolbox';
+type Mode = 'scores' | 'toolbox' | 'variants';
 
 const SIDEBAR_DEFAULT = 256;
 const SIDEBAR_MIN = 200;
@@ -56,6 +57,7 @@ export default function App() {
   const [starting, setStarting] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);  // the VCF variant opened from the list
   const [error, setError] = useState("");
+  const [dbVersion, setDbVersion] = useState(0);  // reloads the Variants tab when a job finishes or notes change
   const sidebarRef = useRef<HTMLElement>(null);
   const closeStreamRef = useRef<(() => void) | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -177,6 +179,7 @@ export default function App() {
       () => {
         setRunning(false);
         loadHistory();
+        setDbVersion((n) => n + 1);
       },
     );
   };
@@ -218,6 +221,22 @@ export default function App() {
     if (window.innerWidth < 640) setIsSidebarCollapsed(true);
   };
 
+  // Variant database: open a stored variant (no service called), rerun stored variants, and a curator's edits.
+  const openStored = async (variantId: string) => {
+    setMode('scores');
+    await startJob(variantId, () => api.openVariant(variantId));
+  };
+  const rerunStored = async (variantIds: string[]) => {
+    setMode('scores');
+    setVariant("");
+    await startJob(variantIds.length === 1 ? variantIds[0] : `Rerun of ${variantIds.length} variants`, () => api.rerunVariants(variantIds));
+  };
+  const curated = (r: VariantResult) => {
+    upsertResult(r);
+    loadHistory();
+    setDbVersion((n) => n + 1);
+  };
+
   const deleteSaved = async (entry: HistoryEntry) => {
     if (entry.status === 'running') return cancelJob(entry.id);
     setHistory((prev) => prev.filter((e) => e.id !== entry.id));
@@ -243,6 +262,7 @@ export default function App() {
   };
   // Back to an empty input for a new variant or VCF; a job that is still running carries on in the background.
   const newQuery = () => {
+    setMode('scores');  // also from the Variants tab, where the input is not shown
     reset();
     setRunning(false);
     setVariant("");
@@ -286,9 +306,10 @@ export default function App() {
 
           <div className="px-2 pt-2">
             <Tabs value={mode} onValueChange={(v) => setMode(v as Mode)}>
-              <TabsList id="mode" className="grid w-full grid-cols-2">
+              <TabsList id="mode" className="grid w-full grid-cols-3">
                 <TabsTrigger value="scores">Score</TabsTrigger>
                 <TabsTrigger value="toolbox">Toolbox</TabsTrigger>
+                <TabsTrigger value="variants" title="Every stored variant, with filters, notes and reruns">Variants</TabsTrigger>
               </TabsList>
             </Tabs>
           </div>
@@ -305,7 +326,7 @@ export default function App() {
           </div>
 
           {/* Settings live in a popup so the sidebar stays about the case */}
-          <div className="border-t p-2">
+          <div className="border-t border-accent p-3">
             <SettingsDialog />
           </div>
         </div>
@@ -359,7 +380,14 @@ export default function App() {
         </div>
 
         {/* Content */}
-        <div className={`flex-1 p-6 overflow-auto flex flex-col ${jobOpen ? '' : 'justify-center'}`}>
+        {mode === 'variants' && (
+          <div className="flex-1 overflow-auto p-6">
+            <div className="mx-auto w-full max-w-6xl">
+              <VariantsView ruleSet={ruleSet} refreshKey={dbVersion} onOpen={openStored} onRerun={rerunStored} />
+            </div>
+          </div>
+        )}
+        <div className={`flex-1 p-6 overflow-auto flex-col ${mode === 'variants' ? 'hidden' : 'flex'} ${jobOpen ? '' : 'justify-center'}`}>
           {!jobOpen && <h2 className="text-xl font-semibold mb-4 text-center">Input Variant</h2>}
 
           {/* Centered input with buttons inside */}
@@ -373,7 +401,7 @@ export default function App() {
                 }}
                 aria-label="Variant"
                 placeholder="17-43045712-G-A, NM_007294.4:c.68_69del, rs80357906 or a CNV: chr22:18912231-21465672 del"
-                className="w-full rounded-lg bg-background border outline-none px-4 py-3 pr-20"
+                className="w-full rounded-lg bg-background border shadow-sm outline-none px-4 py-3 pr-20 transition-shadow focus-visible:ring-1 focus-visible:ring-ring"
               />
               {/* VCF upload: a ranked list of up to MAX_VCF_VARIANTS variants */}
               <input
@@ -410,7 +438,7 @@ export default function App() {
           </div>}
 
           {background.length > 0 && (
-            <div className="mx-auto mt-3 w-full max-w-2xl space-y-1 rounded-md border bg-muted/50 px-3 py-2 text-sm" role="status">
+            <div className="mx-auto mt-3 w-full max-w-2xl space-y-1 rounded-lg border bg-muted/50 px-3 py-2 text-sm" role="status">
               {background.map((e) => (
                 <div key={e.id} className="flex flex-wrap items-center gap-x-2">
                   <span className="min-w-0 truncate">
@@ -440,7 +468,8 @@ export default function App() {
                 </p>
               )}
               {/* Both stay mounted so toolbox results survive switching tabs */}
-              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} ruleSet={ruleSet} selected={selected} onSelect={setSelected} onRerun={rerunFailed} jobId={jobId} /></div>
+              <div hidden={mode !== 'scores'}><ScoreView results={results} pending={pending} events={events} ruleSet={ruleSet} selected={selected} onSelect={setSelected} onRerun={rerunFailed} jobId={jobId}
+                onRefresh={(id) => rerunStored([id])} onCurated={curated} /></div>
               <div hidden={mode !== 'toolbox'}><ToolboxView jobId={jobId} results={results} pending={pending} variantId={selected} onVariant={setSelected} /></div>
             </div>
           )}

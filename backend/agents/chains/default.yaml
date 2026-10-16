@@ -6,7 +6,7 @@
 #             classifies anything.
 #   agents:   run in order, after the prefetch. Here only one: a short summary of
 #             the papers LitVar2 links to the variant, keeping the PMIDs.
-#     llm:     an LLM profile from Settings ("default", "local", ...)
+#     llm:     "default" (the provider chosen in Settings), or "openai" / "local" to pin one
 #     skills:  tools the agent may call (none here: the papers are prefetched)
 #     context: skills whose results go in the agent's prompt (empty = all)
 #     output:  a structured output name from agents/outputs.py, or omit for text.

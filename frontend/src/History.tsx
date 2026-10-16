@@ -64,7 +64,7 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
                 type="button"
                 onClick={() => onOpen(e)}
                 aria-current={e.id === activeId ? 'true' : undefined}
-                className={`w-full rounded-md px-2 py-1.5 pr-7 text-left outline-none transition-colors hover:bg-accent focus-visible:bg-accent ${
+                className={`w-full rounded-xs px-2 py-1.5 pr-7 text-left outline-none transition-colors hover:bg-accent focus-visible:bg-accent ${
                   e.id === activeId ? 'bg-accent' : ''
                 }`}
               >
@@ -78,7 +78,7 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
                   )}
                   {e.status !== 'running' && e.kind !== 'vcf' && classes[0] && (
                     <span className="flex shrink-0 items-center gap-1" title={classes[0]}>
-                      <span className={`h-2 w-2 rounded-full ${DOT[classes[0]] ?? 'bg-zinc-400'}`} />
+                      <span className={`h-2 w-2 rounded-[1px] ${DOT[classes[0]] ?? 'bg-zinc-400'}`} />
                       {SHORT[classes[0]] ?? classes[0]}
                     </span>
                   )}
@@ -91,7 +91,7 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
                 onClick={() => onDelete(e)}
                 aria-label={e.status === 'running' ? `Cancel scoring ${title(e)}` : `Remove ${title(e)} from history`}
                 title={e.status === 'running' ? 'Cancel this scoring' : 'Remove from history'}
-                className="absolute right-1 top-1.5 rounded p-0.5 text-muted-foreground opacity-0 outline-none hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                className="absolute right-1 top-1.5 rounded-xs p-0.5 text-muted-foreground opacity-0 outline-none hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

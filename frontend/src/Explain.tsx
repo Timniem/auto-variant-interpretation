@@ -17,14 +17,14 @@ function Tip({ text, children, label }: { text: string; children: ReactNode; lab
       <Popover.Trigger asChild>
         <button type="button" aria-label={label} onPointerEnter={(e) => e.pointerType === 'mouse' && hover(true)}
           onPointerLeave={(e) => e.pointerType === 'mouse' && hover(false)} onClick={() => setOpen((o) => !o)}
-          className="inline cursor-help rounded-sm text-left align-baseline outline-none">
+          className="inline cursor-help rounded-xs text-left align-baseline outline-none">
           {children}
         </button>
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content side="top" align="start" sideOffset={6} collisionPadding={12}
           onPointerEnter={() => hover(true)} onPointerLeave={() => hover(false)} onOpenAutoFocus={(e) => e.preventDefault()} onCloseAutoFocus={(e) => e.preventDefault()}
-          className="z-50 max-w-[min(22rem,calc(100vw-2rem))] rounded-md border bg-popover px-3 py-2 text-xs font-normal leading-relaxed text-popover-foreground shadow-md">
+          className="z-50 max-w-[min(22rem,calc(100vw-2rem))] rounded-xs border bg-popover px-3 py-2 text-xs font-normal leading-relaxed text-popover-foreground shadow-md">
           {text}
         </Popover.Content>
       </Popover.Portal>

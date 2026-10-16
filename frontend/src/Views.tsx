@@ -21,7 +21,7 @@ export function ViewBlock({ view }: { view: View }) {
       {view.kind === 'table' && <TableView data={view.data} />}
       {view.kind === 'chart' && <ChartView data={view.data} />}
       {view.kind === 'image' && (
-        <img src={`data:${view.data.mime};base64,${view.data.base64}`} alt={view.title} className="w-full rounded border bg-white" />
+        <img src={`data:${view.data.mime};base64,${view.data.base64}`} alt={view.title} className="w-full rounded-xs border bg-white" />
       )}
       {view.kind === 'html' && <HtmlView data={view.data} title={view.title} />}
       {view.kind === 'track' && <ProteinMapView data={view.data} />}
@@ -138,7 +138,7 @@ function Legend({ items }: { items: (readonly [string, string])[] }) {
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
       {items.map(([color, label]) => (
         <span key={label} className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: color }} /> {label}
+          <span className="inline-block h-2.5 w-2.5 rounded-[1px]" style={{ background: color }} /> {label}
         </span>
       ))}
     </div>
@@ -187,7 +187,7 @@ function HtmlView({ data, title }: { data: Extract<View, { kind: 'html' }>['data
         srcDoc={srcDoc}
         sandbox="allow-scripts"
         onLoad={post}
-        className="w-full rounded border"
+        className="w-full rounded-xs border"
         style={{ height: data.height ?? 420, background }}
       />
       {data.legend && <Legend items={data.legend} />}
@@ -240,7 +240,7 @@ function ProteinMapView({ data }: { data: ProteinMap }) {
       )}
     </svg>
     {hover && (
-      <div className="pointer-events-none absolute z-10 w-max max-w-[18rem] -translate-x-1/2 -translate-y-full rounded-md border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md"
+      <div className="pointer-events-none absolute z-10 w-max max-w-[18rem] -translate-x-1/2 -translate-y-full rounded-xs border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md"
         style={{ left: hover.x, top: hover.y - 8 }}>
         {hover.text}
       </div>
@@ -309,9 +309,9 @@ function BarsView({ data }: { data: Bars }) {
       </svg>
       {(variant || wildtype) && (
         <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-          {variant && <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-sm" style={{ background: VARIANT }} />
+          {variant && <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-[1px]" style={{ background: VARIANT }} />
             Variant {variant.label}: {variant.value.toFixed(2)}</span>}
-          {wildtype && <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full" style={{ background: WILDTYPE }} />
+          {wildtype && <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-[1px]" style={{ background: WILDTYPE }} />
             Wildtype {wildtype.label}: {wildtype.value.toFixed(2)}</span>}
           {data.threshold !== undefined && <span className="inline-flex items-center gap-1.5"><span className="h-0 w-4 border-t-2 border-dashed border-red-600" />
             Cut-off {data.threshold}</span>}

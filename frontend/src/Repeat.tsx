@@ -90,7 +90,7 @@ export function RepeatSummaryCard({ r }: { r: VariantResult }) {
       {s && hasRanges && (
         <>
           <div className="space-y-1" aria-hidden>
-            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-muted">
+            <div className="relative h-2.5 w-full overflow-hidden rounded-xs bg-muted">
               {ZONES.map(([key, , color]) => {
                 const range = s.ranges[key]
                 if (!range) return null
@@ -100,7 +100,7 @@ export function RepeatSummaryCard({ r }: { r: VariantResult }) {
               })}
             </div>
             <div className="relative h-3">
-              <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-full bg-foreground ring-2 ring-card" style={{ left: `${pct(count)}%` }} />
+              <div className="absolute -top-[18px] h-4 w-1 -translate-x-1/2 rounded-[1px] bg-foreground ring-2 ring-card" style={{ left: `${pct(count)}%` }} />
             </div>
           </div>
           <div className="grid gap-x-4 gap-y-0.5 text-sm sm:grid-cols-3">

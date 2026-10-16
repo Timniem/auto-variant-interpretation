@@ -96,7 +96,7 @@ export function ToolboxView({ jobId, results, pending, variantId: shared, onVari
           <select
             value={current.variant_id}
             onChange={(e) => setVariantId(e.target.value)}
-            className="rounded-md border bg-background px-2 py-1 font-mono text-xs"
+            className="rounded-xs border bg-background px-2 py-1 font-mono text-xs"
           >
             {variants.map((v) => <option key={v.variant_id} value={v.variant_id}>{shortSeq(v.build_variant_id)}</option>)}
           </select>
@@ -115,7 +115,7 @@ export function ToolboxView({ jobId, results, pending, variantId: shared, onVari
                     aria-label={param.replace(/_/g, ' ')}
                     value={args[skill.name]?.[param] ?? p.enum![0]}
                     onChange={(e) => setArgs((prev) => ({ ...prev, [skill.name]: { ...prev[skill.name], [param]: e.target.value } }))}
-                    className="rounded-md border bg-background px-2 py-1 text-xs"
+                    className="rounded-xs border bg-background px-2 py-1 text-xs"
                   >
                     {p.enum!.map((v) => <option key={v} value={v}>{skill.labels[v] ?? v}</option>)}
                   </select>
@@ -154,14 +154,14 @@ function ToolCard({ name, description, misfit, hasBody, controls, children }: {
 }) {
   const [open, setOpen] = useCollapsed()
   return (
-    <section className={`min-w-0 break-words rounded-xl border bg-card p-4 space-y-3 ${misfit ? 'opacity-60' : ''}`}
+    <section className={`min-w-0 break-words rounded-lg border bg-card p-4 space-y-3 ${misfit ? 'opacity-60' : ''}`}
       aria-label={title(name)} aria-disabled={misfit ? true : undefined}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1 space-y-1">
           <h3 className="flex items-center font-medium">
             <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
               aria-label={`${open ? 'Collapse' : 'Expand'} ${title(name)}`}
-              className="-ml-1 mr-1 rounded p-0.5 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
+              className="-ml-1 mr-1 rounded-xs p-0.5 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
               <Chevron open={open} />
             </button>
             {title(name)}<InfoTip text={TOOL_HELP[name]} label={`About ${title(name)}`} />

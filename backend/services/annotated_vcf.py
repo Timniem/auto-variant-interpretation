@@ -25,7 +25,8 @@ FIXED = [
     ("consequence", "VI_CONSEQUENCE", "String", "Consequence terms, separated by |"),
     ("acmg_class", "VI_ACMG_CLASS", "String", "Predicted class (ACMG/AMP; for CNVs and SVs the ACMG/ClinGen CNV points)"),
     ("acmg_criteria", "VI_ACMG_CRITERIA", "String",
-     "Criteria met, separated by |: code_strength for small variants, code(points) for CNVs and SVs"),
+     "Criteria met, separated by |: code_strength for small variants, code(points) for CNVs and SVs; "
+     "_manual marks clinical evidence a curator added"),
     ("acmg_points", "VI_ACMG_POINTS", "Float", "Sum of the points of the criteria met (ClinGen SVI points; CNV/SV: ACMG/ClinGen CNV points)"),
     ("sv_genes", "VI_SV_GENES", "String",
      "CNV/SV: protein-coding genes overlapped (CNV) or at a breakpoint (other SVs), separated by |"),
@@ -83,11 +84,12 @@ def _capped(items: List[str], limit: int = MAX_GENES) -> Optional[str]:
 
 
 def _criterion(c: Dict[str, Any]) -> str:
+    manual = "_manual" if c.get("manual") else ""  # clinical evidence a curator added (services/manual_evidence.py)
     if c.get("strength"):
-        return f"{c['code']}_{c['strength']}"
+        return f"{c['code']}_{c['strength']}{manual}"
     if c.get("points") is not None:  # CNV/SV criteria carry points, not a strength
-        return f"{c['code']}({c['points']:+g})"
-    return c["code"]
+        return f"{c['code']}({c['points']:+g}){manual}"
+    return c["code"] + manual
 
 
 def _number(value: Any) -> bool:
@@ -123,7 +125,7 @@ def variant_values(result: Dict[str, Any], rule_set: Optional[str] = None) -> Di
         # Structural variants: most evidence is overlaps with other records (gnomAD-SV, DECIPHER, DGV, ClinVar,
         # ClinGen regions) with few single numbers, so each tool's one-line finding goes in as well.
         genes = _genes(annotations)
-        values.update({"sv_genes": _capped(genes), "sv_gene_count": annotations.get("protein_coding_genes", len(genes)),
+        values.update({"sv_genes": _capped(genes), "sv_gene_count": annotations.get("protein_coding_genes", len(genes) or None),
                        "omim_morbid_genes": _capped(list(annotations.get("omim_morbid_genes") or [])),
                        "repeat_locus": annotations.get("repeat_locus")})
         for e in result.get("evidence") or []:
@@ -176,6 +178,17 @@ def _alleles(alts: List[str], ids: List[str]) -> List[Optional[str]]:
     return out
 
 
+def _tr_info(v: Dict[str, Any]) -> str:
+    """INFO for a tandem repeat as a VCF 4.4 <CNV:TR> record. A locus with several motifs ("CAG+CCG") keeps the
+    total copies under the first motif: the split per motif is not kept, the total is what is interpreted."""
+    motifs = [m for m in (v.get("motif") or "").split("+") if m] or ["N"]
+    count = v.get("repeat_count")
+    fields = ["SVTYPE=CNV"] + ([f"END={v['end']}"] if v.get("end") else []) + [f"RN={len(motifs)}", "RUS=" + ",".join(motifs)]
+    if count is not None:
+        fields.append("RUC=" + ",".join([f"{count:g}"] + ["0"] * (len(motifs) - 1)))
+    return ";".join(fields)
+
+
 def _strip_old(info: str) -> List[str]:
     return [f for f in info.split(";") if f and f != "." and not f.startswith(PREFIX)] if info else []
 
@@ -198,12 +211,16 @@ def build(job: Dict[str, Any], results: List[Dict[str, Any]], rule_set: Optional
         header = ["##fileformat=VCFv4.2"]
         columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
         records = []
-        sv = False
-        tr = False
+        sv = tr = False
         for r in ordered:
             v = r.get("variant") or {}
-            pos, info = v.get("pos"), "."
-            if v.get("kind") in ("cnv", "sv", "tr") and v.get("sv_type"):
+            pos, info, alt = v.get("pos"), ".", v.get("alt") or "."
+            if v.get("kind") == "tr" or v.get("sv_type") == "TR":
+                # VCF 4.4 tandem repeat: <CNV:TR> with the motif (RUS) and its copies (RUC); POS is the base before it.
+                # The app's own allele label (<TR:locus>) means nothing to other readers, or to the app reading it back.
+                tr = True
+                pos, alt, info = (pos - 1 if pos else pos), "<CNV:TR>", _tr_info(v)
+            elif v.get("kind") in ("cnv", "sv") and v.get("sv_type"):
                 sv = True
                 alt = v.get("alt") or ""
                 if alt.startswith("<") and v["sv_type"] in ("DEL", "DUP", "INV", "CNV") and pos:
@@ -213,21 +230,24 @@ def build(job: Dict[str, Any], results: List[Dict[str, Any]], rule_set: Optional
                     fields.append(f"END={v['end']}")
                 if v.get("svlen"):
                     fields.append(f"SVLEN={v['svlen']}")
-                if v["sv_type"] == "TR" and v.get("repeat_count"):
-                    fields.append(f"RUC={str(int(v['repeat_count']))}")
-                    fields.append(f"RUS={v['motif']}")
-                    tr = True
                 info = ";".join(fields)
-            records.append(("\t".join([str(v.get("chrom")), str(pos), ".", v.get("ref") or "N", v.get("alt") or ".",
+            records.append(("\t".join([str(v.get("chrom")), str(pos), ".", v.get("ref") or "N", alt,
                                        ".", ".", info]), [v.get("variant_id")]))
         header.append("##reference=GRCh38")
+        header += [f"##contig=<ID={c},assembly=GRCh38>" for c in dict.fromkeys(str((r.get("variant") or {}).get("chrom")) for r in ordered)]
         if sv:
             header += ['##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">',
                        '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant">',
                        '##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Length of the structural variant">']
         if tr:
-            header += ['##INFO=<ID=RUC,Number=1,Type=String,Description="Repeat Unit Counts">',
-                       '##INFO=<ID=RUS,Number=1,Type=String,Description="Repeat Unit sequence">',]
+            header[0] = "##fileformat=VCFv4.4"  # <CNV:TR>, RUS, RUC and RN are VCF 4.4
+            header += ['##ALT=<ID=CNV:TR,Description="Tandem repeat">',
+                       '##INFO=<ID=RN,Number=A,Type=Integer,Description="Number of repeat units (motifs) in each allele">',
+                       '##INFO=<ID=RUS,Number=.,Type=String,Description="Repeat unit sequence of each motif">',
+                       '##INFO=<ID=RUC,Number=.,Type=Float,Description="Number of copies of each repeat unit">']
+            if not sv:
+                header += ['##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">',
+                           '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant">']
     if not header or not header[0].startswith("##fileformat"):
         header.insert(0, "##fileformat=VCFv4.2")
 

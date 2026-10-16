@@ -7,8 +7,8 @@
   :root {
     /* Light Theme: Blue + Cream */
     --background: 45 50% 96%;            /* cream */
-    --foreground: 215 35% 18%;           /* dark blue-grey */
-    --card: 0 0% 100%;
+    --foreground: 20 35% 16%;           /* dark red-grey */
+    --card: 45 50% 98%;
     --card-foreground: 215 35% 18%;
     --popover: 0 0% 100%;
     --popover-foreground: 215 35% 18%;
@@ -18,21 +18,21 @@
     --secondary-foreground: 215 35% 18%;
     --muted: 45 30% 92%;
     --muted-foreground: 215 15% 40%;
-    --accent: 45 35% 90%;               /* soft blue accent */
+    --accent: 45 28% 87%;               /* hover / selected */
     --accent-foreground: 215 35% 18%;
     --destructive: 0 75% 55%;
     --destructive-foreground: 0 0% 100%;
     --border: 210 20% 85%;
     --input: 210 20% 85%;
     --ring: 215 85% 45%;
-    --radius: 0.5rem;
+    --radius: 5px;
   }
 
   .dark {
     /* Dark Theme: Dark Grey + light grey */
     --background: 220 10% 5%;           /* dark grey */
     --foreground: 0 0% 92%;
-    --card: 210 10% 16%;
+    --card: 220 10% 10%;
     --card-foreground: 0 0% 92%;
     --popover: 210 10% 16%;
     --popover-foreground: 0 0% 92%;

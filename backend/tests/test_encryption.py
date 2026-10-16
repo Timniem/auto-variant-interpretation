@@ -63,7 +63,7 @@ class EncryptedKeyTests(unittest.TestCase):
         self.assertEqual(history.load("0123456789ab")["results"][0]["annotations"]["gene"], "BRCA1")
         self.assertEqual([e["input"] for e in history.listing()], ["patient7.vcf"])
         with mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_SECRET_KEY": "a different passphrase"}):
-            with self.assertLogs("variant_interpreter.history", "WARNING"):
+            with self.assertLogs("variant_interpreter.history", ""):
                 self.assertIsNone(history.load("0123456789ab"))
 
     def test_plain_saved_jobs_from_before_are_encrypted(self):

@@ -56,6 +56,8 @@ class RetryTransport(httpx.AsyncBaseTransport):
                 retry_after = response.headers.get("Retry-After", "")
                 if retry_after.replace(".", "", 1).isdigit():
                     delay = min(float(retry_after), 10.0)
+                if response.status_code == 429:  # over the limit: the other requests to this host wait too
+                    _polite.back_off(request.url.host, delay)
                 await response.aclose()
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")

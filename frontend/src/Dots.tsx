@@ -1,7 +1,7 @@
 // Looping dots for work in progress: . .. ... .. . (a static ellipsis with reduced motion).
 import { useEffect, useState } from 'react'
 
-const FRAMES = ['.', '..', '...', '..']
+const FRAMES = [' .', ' ..', ' ...', ' ..']
 
 export function Dots() {
   const [i, setI] = useState(0)

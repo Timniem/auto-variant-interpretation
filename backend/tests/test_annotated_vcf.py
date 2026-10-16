@@ -131,6 +131,22 @@ class AnnotatedVcfTests(unittest.TestCase):
         self.assertEqual(record[:5], ["22", "18912230", ".", "N", "<DEL>"])
         self.assertTrue(record[7].startswith("SVTYPE=DEL;END=21465672;"))
 
+    def test_tandem_repeat_reads_back(self):
+        from normalization.sv import normalize_any
+
+        tr = {"variant": {"variant_id": "4-3074877-3074933-TR-CAG-45", "chrom": "4", "pos": 3074877, "end": 3074933, "ref": "C",
+                          "alt": "<TR:HTT>", "kind": "tr", "sv_type": "TR", "motif": "CAG", "repeat_count": 45.0},
+              "annotations": {"repeat_locus": "HTT"}, "evidence": [], "scores": [],
+              "acmg": {"classification": "Pathogenic", "framework": "tr", "criteria": []}}
+        text = annotated_vcf.build({"vcf": None}, [tr])
+        self.assertTrue(text.startswith("##fileformat=VCFv4.4"))
+        record = text.splitlines()[-1]
+        self.assertEqual(record.split("\t")[:5], ["4", "3074876", ".", "C", "<CNV:TR>"])
+        self.assertEqual(info(record)["RUC"], "45")
+        self.assertEqual(info(record)["VI_REPEAT_LOCUS"], "HTT")
+        # The app (and other readers) read the exported repeat back as the same variant.
+        self.assertEqual([v.variant_id for v in normalize_any(record, build="GRCh38", trust_vcf=True)], [tr["variant"]["variant_id"]])
+
 
 class AnnotatedVcfApiTests(unittest.TestCase):
     def test_vcf_job_download(self):
