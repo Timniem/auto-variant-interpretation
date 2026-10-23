@@ -1,4 +1,5 @@
-"""Terms of use of the public services (skills/_polite.py): User-Agent, request rate per host, cached answers."""
+"""Terms of use of the public services (skills/_polite.py): User-Agent, request rate per host, cached answers,
+and skipping a host that stopped answering."""
 
 import asyncio
 import os
@@ -128,6 +129,141 @@ class CacheTests(unittest.TestCase):
         with mock.patch.object(_polite.time, "time", lambda: 1e12):
             self.get("/found")
         self.assertEqual(len(self.calls), 2)
+
+
+class HostDownTests(unittest.TestCase):
+    """A host that does not answer is skipped for an hour instead of every variant waiting for its timeout."""
+
+    def setUp(self):
+        _polite.reset_down()
+        self.calls = []
+        self.env = mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_HOST_DOWN_MINUTES": "60"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(_polite.reset_down)
+
+    def get(self, url, outcome):
+        def fake(request):
+            self.calls.append(str(request.url))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return httpx.Response(outcome)
+
+        async def go():
+            async with httpx.AsyncClient(transport=_retry.RetryTransport(httpx.MockTransport(fake))) as http:
+                return await http.get(url)
+        with mock.patch.object(_retry, "DELAYS", (0, 0)):
+            return asyncio.run(go())
+
+    def test_no_connection_skips_the_host_for_an_hour(self):
+        with self.assertRaises(httpx.ConnectError):
+            self.get("https://databases.lovd.nl/a", httpx.ConnectError("refused"))
+        self.assertEqual(len(self.calls), 3)  # the usual retries, once
+        with self.assertRaises(_polite.HostDown) as caught:
+            self.get("https://databases.lovd.nl/b", 200)
+        self.assertEqual(len(self.calls), 3)  # not sent
+        self.assertRegex(str(caught.exception), r"databases\.lovd\.nl unreachable since \d\d:\d\d \(ConnectError\), "
+                                                r"skipped \(retry after \d\d:\d\d\)")
+        self.assertEqual(self.get("https://rest.ensembl.org/x", 200).status_code, 200)  # other hosts are not affected
+        self.assertEqual([d["host"] for d in _polite.down_hosts()], ["databases.lovd.nl"])
+
+    def test_a_timeout_counts_but_an_answer_does_not(self):
+        for status in (404, 400, 500, 503):
+            self.assertEqual(self.get("https://databases.lovd.nl/a", status).status_code, status)
+        self.assertEqual(_polite.down_hosts(), [])
+        with self.assertRaises(httpx.ReadTimeout):
+            self.get("https://databases.lovd.nl/a", httpx.ReadTimeout("slow"))
+        self.assertEqual(_polite.down_hosts()[0]["reason"], "ReadTimeout")
+
+    def test_a_slow_post_is_a_large_query_not_a_host_down(self):
+        async def go():
+            def fake(request):
+                raise httpx.ReadTimeout("slow")
+            async with httpx.AsyncClient(transport=_retry.RetryTransport(httpx.MockTransport(fake))) as http:
+                await http.post("https://rest.ensembl.org/vep/homo_sapiens/region", json={"variants": []})
+        with self.assertRaises(httpx.ReadTimeout):
+            asyncio.run(go())
+        self.assertEqual(_polite.down_hosts(), [])
+
+    def test_slow_query_while_the_host_answers_others_is_not_down(self):
+        _polite.mark_up("databases.lovd.nl", now=200.0)  # another request got its answer after this one was sent
+        _polite.mark_down("databases.lovd.nl", "ReadTimeout", sent=100.0, now=230.0)
+        self.assertEqual(_polite.down_hosts(), [])
+
+    def test_after_the_hour_one_request_tries_again(self):
+        _polite.mark_down("databases.lovd.nl", "ConnectError", now=0.0)
+        with self.assertRaises(_polite.HostDown):
+            _polite.check_host("databases.lovd.nl", now=3599.0)
+        _polite.check_host("databases.lovd.nl", now=3601.0)  # this one goes out
+        with self.assertRaises(_polite.HostDown):  # the others wait for its outcome
+            _polite.check_host("databases.lovd.nl", now=3602.0)
+        _polite.mark_up("databases.lovd.nl")
+        _polite.check_host("databases.lovd.nl", now=3603.0)
+
+    def test_turned_off_and_reset(self):
+        with mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_HOST_DOWN_MINUTES": "0"}):
+            _polite.mark_down("databases.lovd.nl", "ConnectError")
+        self.assertEqual(_polite.down_hosts(), [])
+        _polite.mark_down("databases.lovd.nl", "ConnectError")
+        _polite.reset_down("databases.lovd.nl")
+        _polite.check_host("databases.lovd.nl")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("VARIANT_INTERPRETER_HOST_DOWN_MINUTES", "AVI_HOST_DOWN_MINUTES"):
+                os.environ.pop(k, None)
+            with mock.patch.object(_polite, "_setting", {"host_down_minutes": 15}.get):
+                self.assertEqual(_polite.down_minutes(), 15.0)
+            with mock.patch.object(_polite, "_setting", {}.get):
+                self.assertEqual(_polite.down_minutes(), 60.0)
+
+    def test_a_request_hanging_until_the_skill_times_out_marks_the_host(self):
+        from skills import registry
+
+        async def hang(request):
+            await asyncio.sleep(10)
+
+        async def skill_body():
+            async with httpx.AsyncClient(transport=_retry.RetryTransport(httpx.MockTransport(hang))) as http:
+                await http.get("https://databases.lovd.nl/x")
+
+        with mock.patch.object(_polite, "HANG_SECONDS", 0.05):
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(registry._within_timeout(skill_body(), 0.1))
+        self.assertEqual(_polite.down_hosts()[0]["host"], "databases.lovd.nl")
+
+    def test_a_cancelled_request_that_did_not_time_out_does_not_count(self):
+        async def hang(request):
+            await asyncio.sleep(10)
+
+        async def go():
+            async with httpx.AsyncClient(transport=_retry.RetryTransport(httpx.MockTransport(hang))) as http:
+                task = asyncio.ensure_future(http.get("https://databases.lovd.nl/x"))
+                await asyncio.sleep(0.1)
+                task.cancel()  # the user stopped the job
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        with mock.patch.object(_polite, "HANG_SECONDS", 0.0):
+            asyncio.run(go())
+        self.assertEqual(_polite.down_hosts(), [])
+
+    def test_lovd_skill_says_it_was_skipped(self):
+        from tests.test_lovd import ANN, BRCA1, FakeLovd
+        from skills import CaseContext, registry
+
+        def run(fake):
+            real = httpx.AsyncClient
+            client = lambda **kw: real(transport=_retry.RetryTransport(httpx.MockTransport(fake)))  # noqa: E731
+            with mock.patch.object(registry.httpx, "AsyncClient", client), mock.patch.object(_retry, "DELAYS", (0, 0)):
+                return asyncio.run(registry.run("lovd", CaseContext(variant=BRCA1, annotations=dict(ANN))))
+
+        first = run(FakeLovd(down=True))
+        self.assertEqual(first.error, "LOVD unreachable: Global Variome shared LOVD: unreachable")
+        fake = FakeLovd()
+        second = run(fake)
+        self.assertFalse(second.ok)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("databases.lovd.nl unreachable since", second.error)
+        self.assertIn("skipped (retry after", second.error)
 
 
 if __name__ == "__main__":

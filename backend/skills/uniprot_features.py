@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from ._isoform import canonical_position
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
 from .protein_change import NAMES, parse_change
 from .protein_structure import HIGHLIGHT, ProteinStructure, structure_view, view_html
@@ -108,27 +109,24 @@ class UniprotFeatures(Skill):
         acc = ctx.annotations.get("uniprot")
         if not acc:
             raise SkillError("no UniProt (Swiss-Prot) accession for this transcript")
-        ref, pos, alt = parse_change(ctx.annotations)
-        r = await http.get(UNIPROT_JSON.format(acc=acc), headers={"Accept": "application/json"})
-        if r.status_code == 404:
-            raise SkillError(f"UniProt has no entry {acc}")
-        r.raise_for_status()
-        entry = r.json()
+        ref, tx_pos, alt = parse_change(ctx.annotations)
+        # UniProt numbers features along its canonical isoform; the transcript may be another one.
+        mapping = await canonical_position(ctx, http, ref, tx_pos)
+        entry, pos = mapping["entry"], mapping["position"]
         seq = (entry.get("sequence") or {}).get("value", "")
-        if seq and (pos > len(seq) or seq[pos - 1] != ref):
-            raise SkillError(f"UniProt {acc} has a different residue at {pos} than this transcript (isoform mismatch)")
 
         features = parse_features(entry)
         here = [f for f in features if touches(f, pos)]
         near = sorted((f for f in features if not touches(f, pos) and distance(f, pos) <= NEAR
                        and f["type"] in SITE_TYPES | VARIANT_TYPES), key=lambda f: distance(f, pos))
-        label = f"p.{NAMES[ref]}{pos}{NAMES[alt]}"
+        label = f"p.{NAMES[ref]}{tx_pos}{NAMES[alt]}"
+        at = f"residue {pos} of {acc}" if pos != tx_pos else str(pos)
         protein = (((entry.get("proteinDescription") or {}).get("recommendedName") or {}).get("fullName") or {}).get("value", acc)
 
         rows = [[f["type"], _where(f), _what(f), "at residue"] for f in here]
         rows += [[f["type"], _where(f), _what(f), f"{distance(f, pos)} away"] for f in near]
         views = [View(kind="table", title=f"UniProt {acc} features at and within {NEAR} residues of {pos}",
-                      caption=protein,
+                      caption=protein + (f"; {mapping['note']}" if mapping["note"] else ""),
                       data={"columns": ["Feature", "Position", "Description", "Where"], "rows": rows or [["–", "–", "No annotated features here", "–"]]})]
 
         # Domain map of the whole protein.
@@ -155,9 +153,9 @@ class UniprotFeatures(Skill):
                           data={"length": length, "mark": pos, "tracks": [t for t in tracks if t["features"]]}))
 
         # The AlphaFold model coloured by domain, with the sites as sticks.
-        af = await ProteinStructure()._alphafold(ctx, http, ref, pos)
+        af = await ProteinStructure()._alphafold(ctx, http, ref, tx_pos)
         if not isinstance(af, str):
-            pdb, _ = af
+            pdb, _, pos = af
             region_res = [(colour_of[f["description"] or f["type"]], list(range(f["start"], f["end"] + 1))) for f in regions]
             by_colour: Dict[str, List[int]] = {}
             for f in sites:
@@ -173,7 +171,7 @@ class UniprotFeatures(Skill):
 
         in_regions = [f["description"] or f["type"] for f in here if f["type"] in REGION_TYPES]
         same = [f for f in here if f["type"] in VARIANT_TYPES]
-        parts = [f"{label} in {protein} ({acc})"]
+        parts = [f"{label} in {protein} ({acc}" + (f", {at}" if pos != tx_pos else "") + ")"]
         parts.append("lies in " + ", ".join(in_regions) if in_regions else "lies outside annotated domains and regions")
         sites_here = [f for f in here if f["type"] in SITE_TYPES]
         if sites_here:
@@ -189,5 +187,6 @@ class UniprotFeatures(Skill):
         scores = [Score(tool="UniProt", name="domain at residue", value=", ".join(in_regions) or None,
                         display=", ".join(in_regions) or "none", acmg="PM1 (context)",
                         threshold="PM1 needs a mutational hotspot or a well-established functional domain without benign variation; overlap alone is not enough")]
-        data = {"accession": acc, "protein": protein, "at_residue": here, "nearby": near}
+        data = {"accession": acc, "protein": protein, "at_residue": here, "nearby": near, "uniprot_position": pos,
+                "isoform": mapping["isoform"], "isoform_note": mapping["note"]}
         return self.ok(self.evidence(summary, data, [f"https://www.uniprot.org/uniprotkb/{acc}/entry#family_and_domains"], scores, views))

@@ -1,5 +1,5 @@
-"""Offline tests for skills, the agent runner, the chain and the jobs API.
-HTTP and the LLM are faked. Run from backend/: python -m unittest -v"""
+"""Offline tests for skills, the chain and the jobs API.
+HTTP is faked. Run from backend/: python -m unittest -v"""
 
 import asyncio
 import sys
@@ -16,8 +16,6 @@ from typing import Any
 os.environ["VARIANT_INTERPRETER_SETTINGS_PATH"] = os.path.join(tempfile.mkdtemp(), "settings.json")
 
 from agents import chain as chain_mod  # noqa: E402
-from agents import runner as runner_mod  # noqa: E402
-from agents.llm import LLMReply, OpenAIClient, ToolCall, profile_problem, text_tool_calls  # noqa: E402
 from normalization import NormalizedVariant  # noqa: E402
 from services.acmg_scorer import classify, classify_points  # noqa: E402
 from skills import CaseContext, registry  # noqa: E402
@@ -367,7 +365,6 @@ class SkillTests(unittest.TestCase):
 
     def test_registry_finds_skills(self):
         self.assertTrue({"ensembl_vep", "gnomad", "clinvar", "pubmed_literature"} <= set(registry.all_skills()))
-        self.assertEqual([t["name"] for t in registry.tool_specs(["gnomad", "nope"])], ["gnomad"])
 
     def test_vep_annotates_and_shares_gene(self):
         with patched_http():
@@ -484,117 +481,50 @@ class SkillTests(unittest.TestCase):
         self.assertIn("unreachable", result.error)
 
 
-class ScriptedLLM:
-    """Plays back replies; records what it was sent."""
-
-    def __init__(self, replies):
-        self.replies = list(replies)
-        self.calls = []
-        self.profile = {"model": "scripted"}
-
-    async def complete(self, system, messages, tools, want_json=False):
-        self.calls.append({"system": system, "messages": list(messages), "tools": [t["name"] for t in tools]})
-        return self.replies.pop(0)
-
-
-VALID_LITERATURE = json.dumps({"summary": "One functional study reports abolished homologous recombination (PMID 111).",
-                               "literature": [{"pmid": "PMID: 111", "stance": "Likely pathogenic", "finding": "Abolished HR.",
-                                               "functional": "loss of function", "probands": "2 patients"},
-                                              {"pmid": "999", "stance": "unrelated", "finding": "Other gene."}]})
-
-
 class ChainTests(unittest.TestCase):
-    def test_rules_decide_and_the_model_only_summarises_literature(self):
-        scripted = ScriptedLLM([
-            LLMReply(text="These papers look pathogenic to me"),  # not JSON: must be retried
-            LLMReply(text=f"```json\n{VALID_LITERATURE}\n```"),
-        ])
+    def test_rules_classify_without_any_model(self):
         events = []
 
         async def emit(type_, data):
             events.append((type_, data))
 
-        chain = chain_mod.load_chain("default")
-        with patched_http(), \
-                mock.patch.object(runner_mod, "make_client", lambda profile: scripted), \
-                mock.patch.object(chain_mod, "llm_problems", lambda c: {}):
-            result = run(chain_mod.run_chain(chain, CaseContext(variant=BRCA1), emit))
+        with patched_http():
+            result = run(chain_mod.run_chain(chain_mod.load_chain("default"), CaseContext(variant=BRCA1), emit))
 
-        self.assertEqual(result["errors"], [])
-        # BRCA1 c.5000C>T fixture: REVEL 0.810 (PP3 moderate), SGE abnormal and PMID 111 (one PS3 strong),
-        # AF 1.7e-6 (PM2 moderate), 2 patients in PMID 111 (PS4 moderate)
+        # BRCA1 c.5000C>T fixture: REVEL 0.810 (PP3 moderate), SGE abnormal in MaveDB (PS3 strong),
+        # AF 1.7e-6 (PM2 supporting under ClinGen SVI)
         codes = {c["code"]: c["strength"] for c in result["acmg"]["criteria"]}
-        self.assertEqual(codes, {"PM2": "supporting", "PP3": "moderate", "PS3": "strong", "PS4": "moderate"})
-        self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")  # 9 ClinGen points
+        self.assertEqual(codes, {"PM2": "supporting", "PP3": "moderate", "PS3": "strong"})
+        self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")  # 7 ClinGen points
         self.assertEqual(result["acmg"]["source"], "rules")
-        self.assertIn("PMID 111", result["literature_summary"])
-        lit = {p["pmid"]: p for p in result["literature"]}
-        self.assertEqual((lit["111"]["stance"], lit["111"]["retrieved"], lit["111"]["year"]), ("pathogenic", True, "2020"))
-        self.assertEqual((lit["999"]["stance"], lit["999"]["retrieved"]), ("not_about_variant", False))
-        self.assertIsNone(result["report"])
         types = [t for t, _ in events]
-        self.assertIn("agent_retry", types)
-        # Missense: the PVS1 helper does not fit, so it is not prefetched.
+        self.assertEqual(types[-1], "acmg_rules")
+        self.assertFalse([t for t in types if t.startswith(("agent_", "llm_"))])
+        for gone in ("literature_summary", "evidence_summary", "report", "outputs", "errors", "usage"):
+            self.assertNotIn(gone, result)
+        # Missense: the PVS1 helper does not fit, so it is not run.
         self.assertEqual([d["skill"] for t, d in events if t == "tool_call"],
                          ["ensembl_vep", "gnomad", "clinvar", "lovd", "gene_context", "omim", "mavedb_functional", "pubmed_literature"])
-        # The model only sees the annotation and the papers, and gets no tools.
-        prompt = scripted.calls[0]["messages"][0]["content"]
-        self.assertIn("[pubmed_literature]", prompt)
-        self.assertNotIn("[gnomad]", prompt)
-        self.assertEqual(scripted.calls[0]["tools"], [])
-
-    def test_no_llm_configured_still_classifies(self):
-        events = []
-
-        async def emit(type_, data):
-            events.append(type_)
-
-        with patched_http(), mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
-            result = run(chain_mod.run_chain(chain_mod.load_chain("default"), CaseContext(variant=BRCA1), emit))
-        self.assertIn("llm_unavailable", events)
-        self.assertEqual(result["acmg"]["classification"], "Likely pathogenic")
-        self.assertIsNone(result["literature_summary"])
         q = result["literature_queries"][0]  # the LitVar2 lookup is shown, with a link to its papers on PubMed
         self.assertEqual((q["source"], q["count"]), ("LitVar2", 3))
         self.assertTrue(q["link"].startswith("https://pubmed.ncbi.nlm.nih.gov/?term=333%5Bpmid%5D"))
-        self.assertTrue(result["literature"])  # papers are listed without a model
-        self.assertIsNone(result["literature"][0]["stance"])
+        paper = result["literature"][0]  # papers are listed as found, with no reading of them
+        self.assertEqual(set(paper), {"pmid", "title", "year", "journal", "link", "accessed"})
+
+    def test_old_chain_files_with_agents_still_load(self):
+        spec = chain_mod.ChainSpec.model_validate({"name": "old", "prefetch": ["gnomad"],
+                                                    "agents": [{"name": "literature", "system": "x"}]})
+        self.assertEqual(spec.prefetch, ["gnomad"])
 
 
-class AdapterTests(unittest.TestCase):
-    def test_text_tool_call_recovery_for_small_models(self):
-        calls = text_tool_calls('Sure! {"name": "gnomad", "arguments": {}}', ["gnomad"])
-        self.assertEqual(calls[0].name, "gnomad")
-        self.assertEqual(text_tool_calls('{"name": "rm_rf", "arguments": {}}', ["gnomad"]), [])
-
-    def _history(self):
-        call = ToolCall(id="c1", name="gnomad", arguments={})
-        return [
-            {"role": "user", "content": "case"},
-            {"role": "assistant", "content": "", "tool_calls": [call], "raw": None},
-            {"role": "tool", "tool_call_id": "c1", "name": "gnomad", "content": "AF 0", "is_error": False},
-            {"role": "user", "content": "answer now"},
-        ]
-
-    def test_openai_messages(self):
-        client = OpenAIClient.__new__(OpenAIClient)
-        out = client._messages("sys", self._history())
-        self.assertEqual([m["role"] for m in out], ["system", "user", "assistant", "tool", "user"])
-        self.assertEqual(out[2]["tool_calls"][0]["function"]["name"], "gnomad")
-
-
-class LlmSettingsTests(unittest.TestCase):
-    """Only two providers: the OpenAI API and a local OpenAI-compatible server; "default" is the chosen one."""
-
+class SettingsTests(unittest.TestCase):
     def setUp(self):
         import settings
 
         self.settings = settings
         d = tempfile.mkdtemp()
         self.patches = [mock.patch.object(settings, "SETTINGS_PATH", __import__("pathlib").Path(d) / "settings.json"),
-                        mock.patch.object(settings, "KEY_PATH", __import__("pathlib").Path(d) / "secret.key"),
-                        mock.patch.dict(os.environ, {"OPENAI_API_KEY": "", "LLM_PROVIDER": "", "LLM_MODEL": "",
-                                                     "LLM_BASE_URL": "", "LLM_API_KEY": ""})]
+                        mock.patch.object(settings, "KEY_PATH", __import__("pathlib").Path(d) / "secret.key")]
         for p in self.patches:
             p.start()
         settings._fernet_cache.clear()
@@ -604,45 +534,16 @@ class LlmSettingsTests(unittest.TestCase):
             p.stop()
         self.settings._fernet_cache.clear()
 
-    def test_default_follows_the_chosen_provider(self):
+    def test_old_model_settings_are_dropped(self):
         s = self.settings
-        self.assertEqual(s.llm_profile("default")["name"], "openai")
-        self.assertIn("OPENAI_API_KEY", profile_problem(s.llm_profile("default")))
-        s.save({"llm_provider": "local", "llm_profiles": {"local": {"model": "qwen3:8b", "base_url": "http://localhost:1234/v1/"}}})
-        profile = s.llm_profile("default")
-        self.assertEqual((profile["name"], profile["model"], profile["base_url"]), ("local", "qwen3:8b", "http://localhost:1234/v1"))
-        self.assertIsNone(profile_problem(profile))  # a local server needs no key
-        s.save({"llm_provider": "openai", "secrets": {"OPENAI_API_KEY": "sk-test"}})
-        self.assertIsNone(profile_problem(s.llm_profile("default")))
-        self.assertEqual(sorted(s.public_view()["llm_profiles"]), ["local", "openai"])
-
-    def test_other_providers_are_refused(self):
-        s = self.settings
-        with self.assertRaises(ValueError):
-            s.save({"llm_provider": "anthropic"})
-        with self.assertRaises(ValueError):
-            s.save({"llm_profiles": {"claude": {"model": "x"}}})
-        s.save({"llm_profiles": {"openai": {"provider": "anthropic", "api_key_secret": "X"}}})
-        self.assertEqual(s.llm_profile("openai")["provider"], "openai")
-        self.assertEqual(s.llm_profile("openai")["api_key_secret"], "OPENAI_API_KEY")
-
-    def test_old_default_profile_is_carried_over(self):
-        s = self.settings
-        s.SETTINGS_PATH.write_text(json.dumps({"llm_profiles": {"default": {
-            "provider": "openai", "model": "llama3.1", "base_url": "http://localhost:11434/v1"}}}))
-        profile = s.llm_profile("default")
-        self.assertEqual((profile["name"], profile["model"]), ("local", "llama3.1"))
-
-    def test_env_picks_the_provider(self):
-        with mock.patch.dict(os.environ, {"LLM_PROVIDER": "openai", "LLM_BASE_URL": "http://localhost:8000/v1"}):
-            profile = self.settings.llm_profile("default")
-        self.assertEqual((profile["name"], profile["base_url"]), ("local", "http://localhost:8000/v1"))
-
-    def test_openai_profile_always_talks_to_openai(self):
-        client = OpenAIClient({"provider": "openai", "model": "gpt-5", "api_key": "sk", "base_url": "http://x/v1"})
-        self.assertIn("api.openai.com", str(client.client.base_url))
-        local = OpenAIClient({"provider": "local", "model": "m", "base_url": "http://localhost:11434/v1"})
-        self.assertIn("localhost:11434", str(local.client.base_url))
+        s.SETTINGS_PATH.write_text(json.dumps({"llm_provider": "local", "llm_profiles": {"local": {"model": "m"}},
+                                               "max_vcf_variants_for_agents": 5, "secrets": {"OPENAI_API_KEY": "sk-old"}}))
+        self.assertFalse([k for k in s.public_view() if "llm" in k or "agents" in k])
+        s.save({"contact_email": "lab@example.org"})
+        stored = json.loads(s.SETTINGS_PATH.read_text())
+        self.assertEqual(stored["contact_email"], "lab@example.org")
+        self.assertFalse({"llm_provider", "llm_profiles", "max_vcf_variants_for_agents"} & set(stored))
+        self.assertNotIn("OPENAI_API_KEY", stored["secrets"])
 
 
 class JobsApiTests(unittest.TestCase):
@@ -653,7 +554,7 @@ class JobsApiTests(unittest.TestCase):
         import main
 
         with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
+                TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "NM_007294.4:c.5000C>T", "hpo_terms": ["HP:0003002"]}).json()["job_id"]
             for _ in range(100):
                 job = client.get(f"/jobs/{job_id}").json()
@@ -739,13 +640,69 @@ class JobsApiTests(unittest.TestCase):
                         time.sleep(0.05)
                 self.assertEqual(job["status"], "done")
                 notices = [e["message"] for e in job["events"] if e["type"] == "notice"]
-                self.assertIn("105 variants; only the first 100", notices[0])
+                self.assertIn("The VCF has 105 records; the first 102 are read", notices[0])
                 self.assertIn("1 record could not be read", notices[1])
                 self.assertIn("1 repeated variant interpreted once", notices[2])
                 started = [e for e in job["events"] if e["type"] == "variant_started"]
                 self.assertEqual(len(started), 100)  # skipped records do not count towards the 100
                 self.assertEqual(len(job["results"]), 99)  # the 100th failed and is reported
                 self.assertEqual([e["error"] for e in job["events"] if e["type"] == "variant_error"], ["RuntimeError: boom"])
+                self.assertEqual((job["remaining_records"], job["chunk"]), (3, 100))
+                self.assertEqual(job["events"][-1]["remaining_records"], 3)
+
+    def test_vcf_is_read_in_rounds_with_classify_next(self):
+        from fastapi.testclient import TestClient
+
+        import jobs
+        import main
+
+        def normalize(line, build=None, **kw):
+            pos = int(line.split("\t")[1])
+            return [BRCA1.model_copy(update={"pos": pos})]
+
+        async def fake_chain(chain, ctx, emit, keep=None):
+            return {"variant": {"variant_id": ctx.variant.variant_id}}
+
+        async def no_batch(cases):
+            return None
+
+        def wait(client, job_id):
+            for _ in range(200):
+                job = client.get(f"/jobs/{job_id}").json()
+                if job["status"] != "running":
+                    return job
+                time.sleep(0.05)
+
+        variant_db.db_path().unlink(missing_ok=True)
+        rows = [f"17\t{2000 + i}\t.\tG\tA\n" for i in range(10)]
+        rows[5] = rows[1]  # a repeat of a variant from the first round
+        vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\n" + "".join(rows)
+        with mock.patch.object(jobs, "normalize", normalize), mock.patch.object(jobs, "run_chain", fake_chain), \
+                mock.patch.object(jobs._batch, "preload", no_batch), TestClient(main.app) as client:
+            job_id = client.post("/jobs/vcf", files={"file": ("cohort.vcf", vcf)}, data={"build": "GRCh38", "max_variants": "4"}).json()["job_id"]
+            job = wait(client, job_id)
+            self.assertEqual((len(job["results"]), job["remaining_records"], job["chunk"]), (4, 6, 4))
+            self.assertEqual(client.post(f"/jobs/{job_id}/vcf/next").status_code, 200)
+            job = wait(client, job_id)
+            self.assertEqual((len(job["results"]), job["remaining_records"]), (8, 1))  # the repeat did not count
+            self.assertEqual(sum(e["type"] == "job_finished" for e in job["events"]), 1)
+            self.assertEqual([e["seq"] for e in job["events"]], list(range(len(job["events"]))))
+            lines = [e["line"] for e in job["events"] if e["type"] == "normalized"]
+            self.assertEqual(lines, [1, 2, 3, 4, 5, 7, 8, 9])  # record numbers in the whole VCF
+
+            # After a restart the rest comes back from the history.
+            jobs._jobs.clear()
+            after = client.post(f"/jobs/{job_id}/vcf/next").json()["after"]
+            job = wait(client, job_id)
+            self.assertEqual((len(job["results"]), job["remaining_records"]), (9, 0))
+            self.assertIn("the last ones in the VCF", [e["message"] for e in job["events"] if e["type"] == "notice"][-1])
+            stream = client.get(f"/jobs/{job_id}/events?after={after}").text
+            self.assertNotIn('"type": "vcf_parsed"', stream)
+            self.assertIn('"type": "job_finished"', stream)
+            annotated = client.get(f"/jobs/{job_id}/annotated.vcf").text
+            self.assertEqual(len([l for l in annotated.splitlines() if not l.startswith("#")]), 10)
+            self.assertEqual(client.post(f"/jobs/{job_id}/vcf/next").status_code, 409)  # nothing left
+            self.assertEqual(client.delete(f"/history/{job_id}").json(), {"deleted": True})
 
     def test_failed_tools_can_be_rerun(self):
         from fastapi.testclient import TestClient
@@ -763,7 +720,7 @@ class JobsApiTests(unittest.TestCase):
 
         with patched_http(), mock.patch.object(sys.modules[__name__], "fake_http", flaky), \
                 mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
+                TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "17-43045712-G-A"}).json()["job_id"]
             for _ in range(100):
                 job = client.get(f"/jobs/{job_id}").json()
@@ -781,7 +738,7 @@ class JobsApiTests(unittest.TestCase):
         self.assertIn("ensembl_vep", [r["skill"] for r in out["rerun"]])
         self.assertEqual(out["result"]["failed_tools"], [])
         self.assertEqual(out["result"]["annotations"]["gene"], "BRCA1")
-        self.assertEqual(out["result"]["annotations"]["transcript_basis"], "MANE Select")
+        self.assertIn("MANE Select", out["result"]["annotations"]["transcript_basis"])
         self.assertEqual(reopened["results"][0]["failed_tools"], [])
         types = [e["type"] for e in reopened["events"]]
         self.assertLess(types.index("variant_rescored"), types.index("job_finished"))  # replays before the end
@@ -883,3 +840,95 @@ class ClinVarMatchingTests(unittest.TestCase):
         self.assertEqual(_hgvs_c("NM_007294.3:c.5560del"), ("NM_007294", "c.5560del"))
         self.assertEqual(_protein("NM_007294.4(BRCA1):c.5000C>T (p.Thr1667Ile)"), ("T", 1667, "I"))
         self.assertIsNone(_protein("NM_007294.4(BRCA1):c.5560del (p.Glu1854fs)"))
+
+
+# The variant hits a minor isoform harder (stop gained) than the MANE Select transcript (missense).
+VEP_TWO_TRANSCRIPTS = [{
+    "most_severe_consequence": "stop_gained",
+    "transcript_consequences": [
+        {**VEP_JSON[0]["transcript_consequences"][1], "biotype": "protein_coding", "canonical": 1},
+        {"gene_symbol": "BRCA1", "transcript_id": "ENST00000471181", "biotype": "protein_coding", "impact": "HIGH",
+         "consequence_terms": ["stop_gained"], "hgvsc": "ENST00000471181.7:c.5063C>A", "hgvsp": "ENSP00000418960.2:p.Ser1688Ter",
+         "protein_id": "ENSP00000418960", "protein_start": 1688, "amino_acids": "S/*"},
+        {"gene_symbol": "NBR2", "transcript_id": "ENST1", "consequence_terms": ["splice_donor_variant"], "biotype": "lncRNA"},
+    ],
+}]
+
+
+class TranscriptChoiceTests(unittest.TestCase):
+    def test_highest_impact_wins_and_ties_go_to_mane(self):
+        from skills.ensembl_vep import _pick_transcript
+
+        tcs = VEP_TWO_TRANSCRIPTS[0]["transcript_consequences"]
+        picked = _pick_transcript(tcs)
+        self.assertEqual(picked["transcript_id"], "ENST00000471181")  # not the lncRNA, though splice donor ranks higher
+        self.assertTrue(picked["_basis"].startswith("highest impact (stop gained)"))
+        tie = [{**tcs[1], "consequence_terms": ["missense_variant"]}, tcs[0]]
+        self.assertEqual(_pick_transcript(tie)["transcript_id"], "ENST00000357654")
+        self.assertIn("MANE Select among 2", _pick_transcript(tie)["_basis"])
+        chosen = _pick_transcript(tcs, "ENST00000357654.9")
+        self.assertEqual((chosen["transcript_id"], chosen["_basis"]), ("ENST00000357654", "chosen for this run"))
+
+    def _vep(self, ctx):
+        def two(request):
+            if "rest.ensembl.org/vep" in str(request.url):
+                return httpx.Response(200, json=VEP_TWO_TRANSCRIPTS)
+            return fake_http(request)
+
+        with mock.patch.object(registry.httpx, "AsyncClient",
+                               lambda **kw: _RealAsyncClient(transport=httpx.MockTransport(two))):
+            return run(registry.run("ensembl_vep", ctx))
+
+    def test_vep_keeps_mane_in_view_and_lists_transcripts(self):
+        ctx = CaseContext(variant=BRCA1)
+        result = self._vep(ctx)
+        self.assertTrue(result.ok, result.error)
+        ann = ctx.annotations
+        self.assertEqual((ann["transcript"], ann["hgvsp"]), ("ENST00000471181", "ENSP00000418960.2:p.Ser1688Ter"))
+        self.assertNotIn("mane_select", ann)
+        self.assertEqual(ann["mane"]["transcript"], "ENST00000357654")
+        self.assertEqual(ann["mane"]["hgvsc"], "ENST00000357654.9:c.5000C>T")
+        self.assertEqual([t["transcript"] for t in ann["transcripts"]], ["ENST00000471181", "ENST00000357654", "ENST1"])
+        self.assertIn("MANE Select ENST00000357654 has missense_variant", result.evidence[0].summary)
+
+        # Rerun on the MANE transcript: the protein fields follow it, and nothing of the isoform is left.
+        ctx = CaseContext(variant=BRCA1, transcript="ENST00000357654", annotations={"protein_sequence": "MSTOP"})
+        self._vep(ctx)
+        self.assertEqual((ctx.annotations["transcript"], ctx.annotations["protein_start"]), ("ENST00000357654", 1667))
+        self.assertEqual(ctx.annotations["mane_select"], "NM_007294.4")
+        self.assertNotIn("mane", ctx.annotations)
+        self.assertNotIn("protein_sequence", ctx.annotations)
+        self.assertEqual(ctx.annotations["transcript_basis"], "chosen for this run")
+
+    def test_rerun_on_another_transcript(self):
+        from fastapi.testclient import TestClient
+
+        import jobs
+        import main
+
+        def wait(client, job_id):
+            for _ in range(100):
+                job = client.get(f"/jobs/{job_id}").json()
+                if job["status"] != "running":
+                    return job
+                time.sleep(0.05)
+            return job
+
+        with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
+                TestClient(main.app) as client:
+            first = client.post("/jobs", json={"variant": "17-43045712-G-A", "force": True}).json()["job_id"]
+            wait(client, first)
+            bad = client.post(f"/jobs/{first}/variants/{BRCA1.variant_id}/transcript", json={"transcript": "ENST999"})
+            self.assertEqual(bad.status_code, 422)
+            out = client.post(f"/jobs/{first}/variants/{BRCA1.variant_id}/transcript", json={"transcript": "ENST1"}).json()
+            job = wait(client, out["job_id"])
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(job["input"], "GRCh38-17-43045712-G-A on ENST1")
+            ann = job["results"][0]["annotations"]
+            self.assertEqual((ann["transcript"], ann["gene"], ann["transcript_basis"]), ("ENST1", "NBR2", "chosen for this run"))
+            self.assertEqual(ann["mane"]["transcript"], "ENST00000357654")
+            # A rerun from the variant database keeps the transcript chosen.
+            again = client.post("/variants/rerun", json={"variant_ids": [BRCA1.variant_id]}).json()["job_id"]
+            self.assertEqual(wait(client, again)["results"][0]["annotations"]["transcript"], "ENST1")
+            back = client.post(f"/jobs/{again}/variants/{BRCA1.variant_id}/transcript", json={"transcript": None}).json()
+            self.assertEqual(wait(client, back["job_id"])["results"][0]["annotations"]["transcript"], "ENST00000357654")

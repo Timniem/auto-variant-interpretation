@@ -10,7 +10,7 @@ import { shortSeq } from './utils'
 import { Chevron, CollapseGroup, useCollapsed } from './Collapsible'
 import { api, type NormalizedVariant, type Skill, type SkillResult, type VariantResult } from './api'
 
-// Short names and blurbs for people; a skill's own description is written for the model.
+// Short names and blurbs for people; a skill's own description is longer.
 const TOOLS: Record<string, [string, string]> = {
   protein_change: ['Protein change', 'Biopython: how the residue and the sequence around it change (Grantham, BLOSUM62, size, charge, hydropathy).'],
   protein_structure: ['Folded protein', 'The AlphaFold model with the residue marked, and ESMFold folds of the region, wildtype vs mutant (ESMFold2 on Biohub when a key is set).'],
@@ -30,9 +30,10 @@ const title = (name: string) => TOOLS[name]?.[0] ?? name.replace(/_/g, ' ').repl
 
 type Run = { loading: boolean; result?: SkillResult; error?: string }
 
-export function ToolboxView({ jobId, results, pending, variantId: shared, onVariant }: {
+export function ToolboxView({ jobId, results, pending, variantId: shared, onVariant, share }: {
   jobId: string | null; results: VariantResult[]; pending: NormalizedVariant[]
   variantId?: string | null; onVariant?: (variantId: string) => void  // shared with the Score tab's open variant
+  share?: ReactNode  // Share analysis button, left of Collapse all / Expand all
 }) {
   const [skills, setSkills] = useState<Skill[]>([])
   const [loadError, setLoadError] = useState('')
@@ -60,6 +61,28 @@ export function ToolboxView({ jobId, results, pending, variantId: shared, onVari
   const variants = results.length ? results.map((r) => r.variant) : pending
   const current = variants.find((v) => v.variant_id === variantId) ?? variants[0]
   const interpreted = !!current && results.some((r) => r.variant.variant_id === current.variant_id)
+
+  // Results the job already holds (Toolbox runs, a scoring tool's result, a shared analysis) show without running
+  // anything; a tool's latest run wins, with its arguments.
+  useEffect(() => {
+    if (!jobId || !current || !interpreted) return
+    let live = true
+    const vid = current.variant_id
+    api.toolResults(jobId, vid).then((stored) => {
+      if (!live || !stored.length) return
+      setRuns((prev) => {
+        const next = { ...prev }
+        for (const s of stored) if (!next[`${vid}|${s.skill}`]?.loading) next[`${vid}|${s.skill}`] = { loading: false, result: s.result }
+        return next
+      })
+      setArgs((prev) => {
+        const next = { ...prev }
+        for (const s of stored) if (Object.keys(s.args).length) next[s.skill] = { ...s.args }
+        return next
+      })
+    }).catch(() => {})
+    return () => { live = false }
+  }, [jobId, current?.variant_id, interpreted])
 
   // Which tools fit this variant's effect (a missense tool does not fit a splice variant).
   const [fit, setFit] = useState<Record<string, string | null>>({})
@@ -102,7 +125,7 @@ export function ToolboxView({ jobId, results, pending, variantId: shared, onVari
           </select>
         </label>
       )}
-      <CollapseGroup label="tools">
+      <CollapseGroup label="tools" leading={share}>
       {[...skills].sort((a, b) => Number(!!fit[a.name]) - Number(!!fit[b.name])).map((skill) => {
         const state = runs[`${current.variant_id}|${skill.name}`]
         const misfit = fit[skill.name]

@@ -28,7 +28,7 @@ from .protein_change import NAMES, check_residue, parse_change, protein_sequence
 from .protein_structure import ProteinStructure, plddt_by_residue
 
 HALF = 150  # residues either side sent to ESM3
-SHOW = 10  # residues either side in the alignment view
+SHOW = 60  # residues either side sent for the alignment view (the card shows as many as fit)
 SAMPLES = 4  # inverse-folding designs
 
 
@@ -56,11 +56,14 @@ class EsmInverseFolding(Skill):
         if ref == alt:
             raise SkillError("synonymous change; nothing to score")
         seq = await protein_sequence(ctx, http)
-        check_residue(seq, ref, pos)
+        check_residue(seq, ref, pos, ctx)
         af = await ProteinStructure()._alphafold(ctx, http, ref, pos)
         if isinstance(af, str):
             raise SkillError(f"{af}, which inverse folding needs")
-        pdb, entry = af
+        pdb, entry, af_pos = af
+        label = f"p.{NAMES[ref]}{pos}{NAMES[alt]}"  # numbered along the transcript
+        renumbered = f" (residue {af_pos} of the AlphaFold model, UniProt's canonical isoform)" if af_pos != pos else ""
+        pos = af_pos  # from here on along the AlphaFold model (UniProt's canonical isoform)
         plddt = plddt_by_residue(pdb)
         af_seq = entry.get("uniprotSequence") or entry.get("sequence") or seq
         lo, hi = max(1, pos - HALF), min(len(af_seq), pos + HALF)
@@ -82,13 +85,12 @@ class EsmInverseFolding(Skill):
         at_site = [d[pos - lo] if len(d) > pos - lo else "-" for d in designs]
         rec = [recovery(native, d) for d in designs]
         site_plddt = plddt.get(pos)
-        label = f"p.{NAMES[ref]}{pos}{NAMES[alt]}"
 
         def count(aa: str) -> str:
             return f"{sum(c == aa for c in at_site)} of {len(at_site)}"
 
         designed = ", ".join(f"{aa} ×{at_site.count(aa)}" for aa in sorted(set(at_site), key=lambda a: -at_site.count(a)))
-        summary = (f"With the AlphaFold backbone of residues {lo}-{hi}, ESM3's LLR for {label} is {s_alt:.2f}, vs "
+        summary = (f"With the AlphaFold backbone of residues {lo}-{hi}, ESM3's LLR for {label}{renumbered} is {s_alt:.2f}, vs "
                    f"{q_alt:.2f} from sequence alone ({'the structure makes the mutant less likely' if s_alt < q_alt - 1 else 'the structure adds little'}). ")
         if designs:
             summary += (f"Inverse folding the backbone {len(designs)} times puts {designed} at {pos} "
@@ -113,7 +115,7 @@ class EsmInverseFolding(Skill):
         if designs:
             views.append(View(kind="alignment", title=f"Sequences ESM3 designs for the backbone around {pos}",
                               caption=f"Inverse folding ({if_model}) of the AlphaFold backbone of residues {lo}-{hi}; column {pos} "
-                                      "highlighted. Dots mean the native residue. % = sequence recovery over the whole window.",
+                                      "highlighted. Bold residues differ from the native sequence. % = sequence recovery over the whole window.",
                               data={"start": start, "mark": pos, "wildtype": ref, "mutant": alt, "rows": rows}))
         scores = [
             Score(tool="ESM3 + AlphaFold backbone", name="structure-conditioned LLR", value=round(s_alt, 3),

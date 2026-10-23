@@ -113,7 +113,8 @@ def normalize(
                 NormalizedVariant(
                     chrom=lv.chrom, pos=pos, ref=ref, alt=alt, build=target,
                     input=text.strip(), input_format=parsed.format, lifted_from=lifted_from,
-                    ref_matches_genome=ref_ok, left_aligned=aligned, warnings=lv_warnings,
+                    ref_matches_genome=ref_ok, left_aligned=aligned, as_written=trusted and ref_ok is None and not aligned,
+                    warnings=lv_warnings,
                 )
             )
     return results

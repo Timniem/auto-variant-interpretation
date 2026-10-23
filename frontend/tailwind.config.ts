@@ -48,6 +48,10 @@ const config: Config = {
         sm: 'calc(var(--radius) - 2px)',
         xs: 'calc(var(--radius) - 2px)',
       },
+      transitionTimingFunction: {
+        // Named so `ease-square` is unambiguous; an arbitrary ease-[...] also matches tailwindcss-animate
+        square: 'cubic-bezier(0.65, 0, 0.35, 1)',
+      },
       keyframes: {
         'accordion-down': {
           from: { height: '0' },

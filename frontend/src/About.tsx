@@ -46,13 +46,6 @@ const SERVICES: { group: string; items: Service[] }[] = [
       { name: 'STRchive (GitHub)', url: 'https://strchive.org', sent: 'Nothing about the variant (catalogue download)', used: 'Disease repeat loci and thresholds' },
     ],
   },
-  {
-    group: 'Literature summary',
-    items: [
-      { name: 'The language model set in Settings (the OpenAI API or a local LLM)', url: '', sent: 'Gene, variant notation and paper abstracts',
-        used: 'Reading the abstracts for case and segregation facts', note: 'A local model keeps this on your computer.' },
-    ],
-  },
 ]
 
 export function AboutDialog() {

@@ -28,7 +28,8 @@ class NormalizedVariant(BaseModel):
     input_format: str
     lifted_from: Optional[str] = None  # "<source build>:<chrom>-<pos>-<ref>-<alt>" when lifted over
     ref_matches_genome: Optional[bool] = None  # None: reference not checked
-    left_aligned: bool = False  # False when no reference sequence was available
+    left_aligned: bool = False  # False when no reference sequence was available, or the record was taken as written
+    as_written: bool = False  # a VCF record taken as the caller wrote it (trust_vcf): REF not re-checked, not re-aligned
     warnings: List[str] = Field(default_factory=list)
 
     @property

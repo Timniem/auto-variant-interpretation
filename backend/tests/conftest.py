@@ -25,4 +25,17 @@ variant_db.import_history = lambda: 0  # not the developer's saved jobs (backend
 @pytest.fixture(autouse=True)
 def _empty_variant_db(monkeypatch, tmp_path):
     monkeypatch.setenv("VARIANT_INTERPRETER_VARIANT_DB", str(tmp_path / "variants.sqlite"))
+    _polite.reset_down()  # a fake connection error in one test does not make a host unreachable in the next
     yield
+
+
+# No HGNC requests for the pseudogene check (services/pseudogenes.py); the curated list still applies.
+from services import pseudogenes  # noqa: E402
+
+
+async def _no_hgnc(gene, http):
+    return []
+
+
+pseudogenes._real_hgnc_lookup = pseudogenes._hgnc_lookup
+pseudogenes._hgnc_lookup = _no_hgnc

@@ -16,7 +16,10 @@ def ucsc_chrom(chrom: str) -> str:
 
 def ucsc_params(chrom: str, start: int, end: int, build: str = "GRCh38") -> dict:
     """Query for 1-based inclusive start..end (UCSC takes 0-based start, exclusive end)."""
-    return {"genome": GENOMES.get(build, "hg38"), "chrom": ucsc_chrom(chrom), "start": start - 1, "end": end}
+    chrom = ucsc_chrom(chrom)
+    # hg19's chrM is the Yoruba sequence (NC_001807); hg38's is rCRS, the MT of both GRCh37 and GRCh38.
+    genome = "hg38" if chrom == "chrM" else GENOMES.get(build, "hg38")
+    return {"genome": genome, "chrom": chrom, "start": start - 1, "end": end}
 
 
 async def sequence(http: httpx.AsyncClient, chrom: str, start: int, end: int, build: str = "GRCh38") -> str:

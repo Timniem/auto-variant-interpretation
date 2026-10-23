@@ -53,6 +53,14 @@ def _missense(annotations: Dict[str, Any]) -> Optional[Tuple[str, int, str]]:
         return None
 
 
+def _mane_missense(annotations: Dict[str, Any], missense: Optional[Tuple[str, int, str]]) -> Optional[Tuple[str, int, str]]:
+    """The same change numbered along the MANE Select protein, when the interpretation is on another transcript
+    whose numbering differs. ClinVar titles name the residue along ClinVar's own (usually MANE Select) transcript."""
+    hgvsp = ((annotations.get("mane") or {}).get("hgvsp") or "").split(":")[-1]
+    mane = _protein(f"({hgvsp.strip('()')})") if missense and hgvsp else None
+    return mane if mane and mane != missense and (mane[0], mane[2]) == (missense[0], missense[2]) else None
+
+
 def _hgvs_c(text: str) -> Optional[Tuple[str, str]]:
     """("NM_007294", "c.5560del") from "NM_007294.4(BRCA1):c.5560del (p.Glu1854fs)"; version ignored."""
     m = _HGVS_C.search(text or "")
@@ -144,6 +152,8 @@ class ClinVar(Skill):
         nearby: List[Dict[str, Any]] = []
         codon: List[Dict[str, Any]] = []  # other variants changing the same residue (PS1/PM5)
         missense = _missense(ctx.annotations) if snv else None
+        mane_missense = _mane_missense(ctx.annotations, missense)
+        changes = [c for c in (missense, mane_missense) if c]  # either numbering matches a ClinVar title
         for uid in result.get("uids", []):
             doc = result.get(uid, {})
             record = {
@@ -165,7 +175,7 @@ class ClinVar(Skill):
             # Same residue (PS1/PM5) is judged on the protein change, also for another base at this very position:
             # e.g. GAT>GAA and GAT>GAG are both p.Asp>Glu, the typical PS1 case.
             protein = _protein(record["title"]) if missense else None
-            if protein and protein[0] == missense[0] and protein[1] == missense[1]:
+            if protein and any(protein[:2] == c[:2] for c in changes):
                 codon.append(record)
             if any(p[0] in span for p in parsed):
                 nearby.append(record)
@@ -185,11 +195,13 @@ class ClinVar(Skill):
                 {"match": "position", "records": nearby[:10]}))
         if codon:
             plp = [r for r in codon if _plp(r)]
-            same = [r for r in plp if _protein(r["title"]) == missense]
-            other = [r for r in plp if _protein(r["title"]) != missense]
+            same = [r for r in plp if _protein(r["title"]) in changes]
+            other = [r for r in plp if _protein(r["title"]) not in changes]
             listed = "; ".join(f"{r['title']}: {r['classification']}" for r in codon[:5])
+            residue = f"residue {missense[1]}" + (f" (residue {mane_missense[1]} of the MANE Select protein, the numbering "
+                                                  "ClinVar uses)" if mane_missense else "")
             evidence.append(self.evidence(
-                f"Other ClinVar variants changing residue {missense[1]}: {listed}",
+                f"Other ClinVar variants changing {residue}: {listed}",
                 {"match": "residue", "records": codon[:10], "same_change_plp": same, "other_change_plp": other}))
         if not exact:
             evidence.insert(0, self.evidence("This exact variant is not in ClinVar.", {"found": False}))

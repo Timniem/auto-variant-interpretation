@@ -267,7 +267,7 @@ class Pvs1Tests(unittest.TestCase):
         self.assertEqual(ev.data["suggested"], "very_strong")
         self.assertEqual(ev.scores[0].acmg, "PVS1")
         self.assertEqual(ev.scores[0].display, "Very strong")
-        self.assertEqual(ev.views[0].data["rows"][2][:2], ["Predicted to undergo NMD?", "yes"])
+        self.assertEqual(ev.views[0].data["rows"][3][:2], ["Predicted to undergo NMD?", "yes"])
 
     def test_cds_from_the_genome_when_ensembl_sequence_is_down(self):
         # The CDS pieces at their genomic positions (exon parts within the translation 1050..3249).
@@ -305,13 +305,13 @@ class Pvs1Tests(unittest.TestCase):
     def test_frameshift_reads_to_the_new_stop(self):
         ins = NormalizedVariant(chrom="1", pos=1060, ref="C", alt="CA", build="GRCh38", input="x", input_format="vcf")
         ev = pvs1("frameshift_variant", variant=ins).evidence[0]
-        self.assertEqual(ev.views[0].data["rows"][1][1], "+1 nt at CDS position 12")
+        self.assertEqual(ev.views[0].data["rows"][2][1], "+1 nt at CDS position 12")
         self.assertIsNotNone(ev.data["ptc_codon"])
         self.assertLess(ev.data["ptc_codon"], 10)
         self.assertEqual(ev.data["suggested"], "very_strong")
         dele = NormalizedVariant(chrom="1", pos=1059, ref="GCT", alt="G", build="GRCh38", input="x", input_format="vcf")
         ev = pvs1("frameshift_variant", variant=dele).evidence[0]
-        self.assertEqual(ev.views[0].data["rows"][1][1], "-2 nt at CDS position 11")
+        self.assertEqual(ev.views[0].data["rows"][2][1], "-2 nt at CDS position 11")
         self.assertTrue(ev.data["nmd"])
 
     def test_in_frame_exon_skipping(self):

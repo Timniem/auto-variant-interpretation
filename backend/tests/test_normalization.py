@@ -85,6 +85,20 @@ class ToyReferenceTests(unittest.TestCase):
         self.assertIsNone(v.ref_matches_genome)
 
 
+class TrustedVcfTests(unittest.TestCase):
+    def test_vcf_record_is_taken_as_written(self):
+        # No reference lookup at all (allow_remote off would raise if one were needed for an anchored SNV).
+        v = normalize("chr1\t1047775\t.\tG\tA", build="GRCh38", allow_remote=False, trust_vcf=True)[0]
+        self.assertEqual(v.variant_id, "1-1047775-G-A")
+        self.assertTrue(v.as_written)
+        self.assertIsNone(v.ref_matches_genome)
+        self.assertFalse(any("No reference" in w for w in v.warnings))
+
+    def test_typed_variant_is_not_marked_as_written(self):
+        v = normalize("17-100-AGG-ACG", build="GRCh38", allow_remote=False, trust_vcf=True)[0]
+        self.assertFalse(v.as_written)
+
+
 class OfflineFallbackTests(unittest.TestCase):
     """An unreachable reference service degrades to trim-only instead of failing."""
 

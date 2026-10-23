@@ -17,7 +17,7 @@ import httpx
 
 from . import biohub
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
-from .protein_change import NAMES, check_residue, parse_change, protein_sequence
+from .protein_change import NAMES, check_residue, parse_change, protein_sequence, sequence_note
 
 MAX_RESIDUES = 2046  # ESM C context without the two special tokens
 DAMAGING = -7.5  # ESM1b cut-off from Brandes et al. 2023 (Nat Genet); only a rough guide for ESM C
@@ -60,7 +60,7 @@ class EsmVariantScore(Skill):
         if model not in biohub.ESMC_MODELS:
             raise SkillError(f"unknown model {model}; choose one of {', '.join(biohub.ESMC_MODELS)}")
         seq = await protein_sequence(ctx, http)
-        check_residue(seq, ref, pos)
+        check_residue(seq, ref, pos, ctx)
         sub, sub_pos = window(seq, pos)
         log_probs = await asyncio.to_thread(biohub.esmc_log_probs, model, sub, sub_pos)
 
@@ -77,7 +77,7 @@ class EsmVariantScore(Skill):
         summary = (f"{name} LLR for {label} is {score:.2f} "
                    f"({'below' if score <= DAMAGING else 'above'} the {DAMAGING} cut-off); "
                    f"it ranks {rank} of 19 substitutions here from most to least damaging, {tolerant} of 19 are above the cut-off, "
-                   f"and ESM C gives the wildtype {NAMES[ref]} p = {p_wt:.2f}.")
+                   f"and ESM C gives the wildtype {NAMES[ref]} p = {p_wt:.2f}." + sequence_note(ctx))
         bars = biohub.llr_bars(ranked, ref, alt)
         views = [View(kind="bars", title=f"{name} LLR of every amino acid at {NAMES[ref]}{pos}",
                       caption=f"log p(substitute) - log p({ref}) with residue {pos} masked; {alt} (this variant) in orange, {ref} (the wildtype, LLR 0 by definition) in blue. "
@@ -88,5 +88,5 @@ class EsmVariantScore(Skill):
                         threshold=f"<= {DAMAGING} likely damaging (ESM1b cut-off, Brandes et al. 2023; a rough guide for "
                                   "ESM C, not calibrated for ACMG)")]
         data = {"model": model, "llr": score, "rank_of_19": rank, "p_wildtype": p_wt, "llr_all": llr,
-                "window": len(sub) < len(seq)}
+                "window": len(sub) < len(seq), "protein": ctx.annotations.get("protein_source")}
         return self.ok(self.evidence(summary, data, ["https://biohub.ai/esm/protein/about"], scores, views))

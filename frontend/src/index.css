@@ -65,5 +65,69 @@
   #root {
     height: 100%;
   }
+  /* The app scrolls inside its own panes; the page itself never does */
+  html,
+  body {
+    overflow: hidden;
+  }
+
+  /* Checkboxes: small squares in the foreground colour instead of the browser's blue */
+  input[type="checkbox"] {
+    @apply appearance-none shrink-0 h-3.5 w-3.5 rounded-xs border border-foreground/40 bg-background
+      cursor-pointer align-middle transition-colors
+      focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring
+      disabled:cursor-not-allowed disabled:opacity-50;
+    background-position: center;
+    background-repeat: no-repeat;
+    background-size: 100% 100%;
+  }
+  input[type="checkbox"]:hover:not(:disabled) {
+    @apply border-foreground/70;
+  }
+  input[type="checkbox"]:checked,
+  input[type="checkbox"]:indeterminate {
+    @apply border-foreground bg-foreground;
+  }
+  input[type="checkbox"]:checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='square'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5'/%3E%3C/svg%3E");
+  }
+  input[type="checkbox"]:indeterminate {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' stroke='white' stroke-width='2.2'%3E%3Cpath d='M4 8h8'/%3E%3C/svg%3E");
+  }
+  .dark input[type="checkbox"]:checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='square'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5'/%3E%3C/svg%3E");
+  }
+  .dark input[type="checkbox"]:indeterminate {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' stroke='black' stroke-width='2.2'%3E%3Cpath d='M4 8h8'/%3E%3C/svg%3E");
+  }
+
+  /* Range sliders: a thin border-coloured track with a small square thumb */
+  input[type="range"] {
+    @apply appearance-none h-4 bg-transparent cursor-pointer focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    @apply h-0.5 rounded-none bg-foreground/25;
+  }
+  input[type="range"]::-moz-range-track {
+    @apply h-0.5 rounded-none bg-foreground/25;
+  }
+  input[type="range"]::-moz-range-progress {
+    @apply h-0.5 bg-foreground;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    @apply appearance-none h-3 w-3 -mt-[5px] rounded-xs border-0 bg-foreground transition-transform;
+  }
+  input[type="range"]::-moz-range-thumb {
+    @apply h-3 w-3 rounded-xs border-0 bg-foreground transition-transform;
+  }
+  input[type="range"]:hover::-webkit-slider-thumb {
+    @apply scale-110;
+  }
+  input[type="range"]:focus-visible::-webkit-slider-thumb {
+    @apply ring-1 ring-ring ring-offset-2 ring-offset-background;
+  }
+  input[type="range"]:focus-visible::-moz-range-thumb {
+    @apply ring-1 ring-ring ring-offset-2 ring-offset-background;
+  }
 }
 

@@ -24,6 +24,9 @@ PP5, BA1, BS1, BS2, BP1, BP3, BP4, BP6, BP7).
 
 - PS1 / PM5 from ClinVar records at the same residue (see README).
 - ClinVar exact matching fixed for indels in repeats and by HGVS name; "no assertion criteria provided" no longer counts as 1 star.
+- The LLM literature step was removed. The rules no longer count PS3/BS3 from papers, PS4, PS2/PM6 or PP1 from
+  facts a model read in abstracts; a curator adds those as clinical evidence. The fixes above for those criteria no
+  longer apply to the rules.
 
 ## Gaps, not fixed (need data or a decision)
 
@@ -33,7 +36,6 @@ PP5, BA1, BS1, BS2, BP1, BP3, BP4, BP6, BP7).
 - **BA1 exception list** (Ghosh 2018) is not checked.
 - **PM2 coverage**: absent from gnomAD is not checked against site coverage.
 - **Phenotype**: PS4, PS2 and PP4 assume the patients have the gene's disease.
-- Literature counts come from abstracts read by a model and may double count patients.
 
 GeneBe also uses PP5/BP6 (a reputable source says P/B). ClinGen SVI retired these
 (Biesecker 2018), so we deliberately do not.

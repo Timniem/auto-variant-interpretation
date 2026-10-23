@@ -5,9 +5,7 @@
 #             and matching population events from gnomAD-SV (gnomad_sv) and CoLoRSdb long-read genomes
 #             (colorsdb, a local VCF in the DATA folder).
 #             services/sv_rules.py carries the ACMG/ClinGen CNV criteria over to the breakpoints.
-#   agents:   none yet.
 name: sv
 description: Inversions, insertions, translocations and complex SVs, scored by their breakpoints.
 prefetch: [sv_breakpoints, gnomad_sv, colorsdb]
-agents: []
 listed: false

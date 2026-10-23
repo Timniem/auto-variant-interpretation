@@ -1,0 +1,11 @@
+# The chain for mitochondrial DNA variants (chrM / MT). Jobs pick it on their own for every small variant
+# on chrM, whatever chain was chosen for the job's nuclear variants.
+#
+#   prefetch: Ensembl VEP (gene, consequence; mitochondrial codon table), gnomAD (v3.1 mtDNA: homoplasmic and
+#             heteroplasmic carriers, haplogroup flag, MitoTIP), MITOMAP and MitoTIP (local files
+#             in DATA: the MITOMAP VCFs, mitotip_scores.txt), ClinVar,
+#             gene context and literature. services/mito_rules.py applies the ClinGen mtDNA specification.
+name: mito
+description: Mitochondrial DNA variants, scored with the ClinGen mtDNA specification of the ACMG/AMP criteria.
+prefetch: [ensembl_vep, gnomad, mitomap, mito_predictors, clinvar, gene_context, omim, pubmed_literature]
+listed: false

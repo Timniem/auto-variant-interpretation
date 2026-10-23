@@ -23,7 +23,7 @@ import urllib.parse
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Iterator, List, Optional
+from typing import Iterator, List, Optional
 
 import httpx
 from appenv import env
@@ -45,7 +45,7 @@ _SERVICES = [
     ("genome.ucsc.edu", "ucsc"), ("ebi.ac.uk/gene2phenotype", "gene2phenotype"), ("ebi.ac.uk", "ebi"),
     ("alphafold", "alphafold"), ("uniprot.org", "uniprot"), ("mavedb.org", "mavedb"),
     ("clinicalgenome.org", "clingen"), ("monarchinitiative.org", "monarch"), ("biohub.ai", "biohub"),
-    ("anthropic.com", "anthropic"), ("openai.com", "openai"), ("alphagenome", "alphagenome"),
+    ("alphagenome", "alphagenome"),
     ("lovd", "lovd"),
 ]
 
@@ -159,38 +159,3 @@ def timed(method: str, url: str, service: Optional[str] = None) -> Iterator[dict
         raise
     log_call(method, url, rec["status"] or 200, (time.monotonic() - start) * 1000, rec["retries"],
              rec.get("error"), service, rec["attempts"])
-
-
-def sdk_http_client(sdk: Any) -> Any:
-    """An HTTP client for the anthropic or openai SDK that writes each request to the log.
-
-    It uses event hooks rather than a custom transport: the SDKs may ship their own httpx fork,
-    whose requests the plain httpx transport rejects (a bare AssertionError). Calls that fail
-    before any response are logged by `log_sdk_failure` in the caller.
-    """
-    factory = getattr(sdk, "DefaultAsyncHttpxClient", None)
-    if factory is None:
-        return None
-
-    async def on_request(request: Any) -> None:
-        try:
-            request.extensions["vi_start"] = time.monotonic()
-        except Exception:
-            pass
-
-    async def on_response(response: Any) -> None:
-        try:
-            request = response.request
-            start = request.extensions.get("vi_start")
-            ms = (time.monotonic() - start) * 1000 if start else 0.0
-            log_call(request.method, str(request.url), response.status_code, ms)
-        except Exception:
-            pass  # never let logging break an LLM call
-
-    return factory(event_hooks={"request": [on_request], "response": [on_response]})
-
-
-def log_sdk_failure(exc: BaseException, url: str, start: float) -> None:
-    """Log an SDK call that failed without an HTTP response (connection error, timeout)."""
-    if getattr(exc, "response", None) is None:
-        log_call("POST", url, None, (time.monotonic() - start) * 1000, error=_describe(exc))

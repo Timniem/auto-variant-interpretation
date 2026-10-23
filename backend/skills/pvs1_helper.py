@@ -19,7 +19,8 @@ Follows the ClinGen SVI decision tree (Abou Tayoun et al. 2018, Hum Mutat
 Not automated: whether the truncated or skipped region is critical to
 function, alternative transcripts, cryptic splice sites and known pathogenic
 variants downstream; the expert still has to check these.
-Uses the Ensembl transcript structure (MANE Select from VEP).
+Uses the Ensembl structure of the transcript the interpretation is on (skills/ensembl_vep.py:
+highest impact, MANE Select on a tie, or the one chosen for a rerun).
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -177,6 +178,11 @@ class Pvs1Helper(Skill):
         if from_genome:
             steps.append(["Coding sequence", "from the genome (UCSC)", "Ensembl's sequence service was unreachable; "
                           "assembled from the GRCh38 genome and the Ensembl exon coordinates"])
+        mane = ann.get("mane") or {}
+        on_mane = bool(ann.get("mane_select")) or not mane.get("transcript")
+        steps.append(["Transcript", transcript, (ann.get("transcript_basis") or "from VEP") + (
+            "" if on_mane else f"; not MANE Select ({mane['transcript']}: {', '.join(mane.get('consequence') or ['no consequence'])}). "
+            "Check that this transcript is biologically relevant (expressed in the affected tissue) before using PVS1")])
         steps.append(["Loss of function a disease mechanism?", {True: "yes", False: "no", None: "unclear"}[mechanism], why])
 
         term = terms[0]
@@ -202,8 +208,11 @@ class Pvs1Helper(Skill):
                       caption="Automated steps of the ClinGen SVI PVS1 decision tree. Not checked: whether the lost region is "
                               "critical, alternative transcripts and cryptic splice sites.",
                       data={"columns": ["Question", "Answer", "Detail"], "rows": steps})]
-        summary = f"PVS1 helper ({term.replace('_', ' ')}): suggested strength {display}. " + " ".join(
-            f"{q} {a}{' (' + d + ')' if d else ''}." for q, a, d in steps[1:])
+        summary = f"PVS1 helper ({term.replace('_', ' ')} on {transcript}): suggested strength {display}. " + " ".join(
+            f"{q} {a}{' (' + d + ')' if d else ''}." for q, a, d in steps
+            if q not in ("Transcript", "Loss of function a disease mechanism?"))
+        if not on_mane:
+            summary += f" Not on the MANE Select transcript ({mane['transcript']}); check this transcript is biologically relevant."
         links = ["https://doi.org/10.1002/humu.23626"]
         return self.ok(self.evidence(summary, data, links, scores, views))
 

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 import settings
-from normalization.sv import is_sv
+from normalization.sv import is_mito, is_sv
 from request_log import describe_error
 
 from . import _polite
@@ -74,6 +74,7 @@ _APPLIES = {
     "snv": (lambda ctx: len(ctx.variant.ref) == 1 and len(ctx.variant.alt) == 1, "only for single-nucleotide variants"),
     "gene": (lambda ctx: bool(ctx.annotations.get("gene")), "only for variants in a gene"),
     "grch38": (lambda ctx: ctx.variant.build == "GRCh38", "only for GRCh38 variants"),
+    "mito": (lambda ctx: is_mito(ctx.variant), "only for mitochondrial DNA variants"),
 }
 
 
@@ -122,15 +123,6 @@ def describe() -> List[Dict[str, Any]]:
     ]
 
 
-def tool_specs(names: List[str]) -> List[Dict[str, Any]]:
-    """Provider-neutral tool definitions for the available skills in `names`."""
-    return [
-        {"name": n, "description": get(n).description, "parameters": get(n).parameters}
-        for n in names
-        if is_available(n)
-    ]
-
-
 def _check_args(skill: Skill, args: Dict[str, Any]) -> Optional[str]:
     props = skill.parameters.get("properties", {})
     unknown = [k for k in args if k not in props]
@@ -156,18 +148,20 @@ async def _stamp(skill: Skill, ctx: CaseContext, http: httpx.AsyncClient, result
 
 async def _within_timeout(coro: Any, timeout: float) -> Any:
     """Like asyncio.wait_for, but time spent waiting for a service's rate limit (_polite) does not count."""
-    box = [0.0]
-    token = _polite.waited.set(box)
+    box, expired = [0.0], [False]
+    tokens = _polite.waited.set(box), _polite.timed_out.set(expired)
     try:
         task = asyncio.ensure_future(coro)  # copies the context, so the task adds its waits to box
     finally:
-        _polite.waited.reset(token)
+        _polite.waited.reset(tokens[0])
+        _polite.timed_out.reset(tokens[1])
     loop = asyncio.get_running_loop()
     start = loop.time()
     try:
         while True:
             left = start + timeout + box[0] - loop.time()
             if left <= 0:
+                expired[0] = True  # a request still hanging now marks its host unreachable (_retry.py)
                 task.cancel()
                 raise asyncio.TimeoutError
             done, _ = await asyncio.wait({task}, timeout=left)
@@ -216,6 +210,8 @@ async def run(name: str, ctx: CaseContext, args: Optional[Dict[str, Any]] = None
         return SkillResult(skill=name, ok=False, error=str(exc))
     except asyncio.TimeoutError:
         return SkillResult(skill=name, ok=False, error=f"timed out after {skill.timeout:.0f}s")
+    except _polite.HostDown as exc:
+        return SkillResult(skill=name, ok=False, error=str(exc))
     except httpx.HTTPError as exc:
         return SkillResult(skill=name, ok=False, error=f"service unreachable: {describe_error(exc)}")
     except Exception as exc:  # a broken skill must not take the job down

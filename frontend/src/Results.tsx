@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { FileDown, FileText } from 'lucide-react'
+import { ArrowDown, ArrowUp, FileDown, FileText, UserPen } from 'lucide-react'
 import { Markdown } from './Markdown'
 import { Button } from './ui/button'
 import { Dismissible } from './Dismissible'
@@ -8,12 +8,14 @@ import { CollapseGroup, CollapsibleSection } from './Collapsible'
 import { Dots } from './Dots'
 import { InfoTip, Term } from './Explain'
 import { CnvSummary, fmtPoints } from './Cnv'
+import { InvolvedGenes, PseudogeneWarning } from './Genes'
 import { RepeatSummaryCard } from './Repeat'
 import { GenomeLinks } from './GenomeLinks'
 import { fmtDate, StaleMark, StoredPanel } from './Curation'
 import { explain } from './glossary'
+import { ModelScoreCell, ModelScorePanel, useModelScores } from './ModelScore'
 import { annotatedVcfUrl, reportUrl } from './api'
-import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteratureOpinion, LiteratureQuery, NormalizedVariant, Score, VariantResult } from './api'
+import type { AcmgAssessment, ClinVarCall, LovdCall, CriterionSource, RuleSet, Direction, Evidence, JobEvent, LiteraturePaper, LiteratureQuery, NormalizedVariant, Score, VariantResult } from './api'
 
 const CLASS_STYLE: Record<string, string> = {
   Pathogenic: 'bg-red-600 text-white',
@@ -27,13 +29,6 @@ const DIRECTION_STYLE: Record<Direction, string> = {
   pathogenic: 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200',
   benign: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200',
   neutral: 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200',
-}
-
-const STANCE_LABEL: Record<NonNullable<LiteratureOpinion['stance']>, [string, Direction]> = {
-  pathogenic: ['supports pathogenic', 'pathogenic'],
-  benign: ['supports benign', 'benign'],
-  uncertain: ['uncertain', 'neutral'],
-  not_about_variant: ['not about this variant', 'neutral'],
 }
 
 function Chip({ direction, children }: { direction?: Direction | null; children: ReactNode }) {
@@ -109,10 +104,9 @@ function SeqText({ text, className = '' }: { text: string; className?: string })
   )
 }
 
-function VariantHeader({ v, gene, hgvsc, hgvsp, ann }: {
-  v: NormalizedVariant; gene?: string; hgvsc?: string; hgvsp?: string; ann?: VariantResult['annotations']
+function VariantHeader({ v, gene, hgvsc, hgvsp, ann, onTranscript }: {
+  v: NormalizedVariant; gene?: string; hgvsc?: string; hgvsp?: string; ann?: VariantResult['annotations']; onTranscript?: OnTranscript
 }) {
-  const short = (x?: string) => x?.split(':').pop()
   return (
     <div className="space-y-1">
       <div className="font-mono text-base font-semibold break-all">
@@ -125,13 +119,14 @@ function VariantHeader({ v, gene, hgvsc, hgvsp, ann }: {
           {hgvsp && <SeqText text={short(hgvsp)!} />}
         </div>
       )}
-      {ann?.transcript && hgvsc && <TranscriptLine ann={ann} />}
+      {ann?.transcript && <TranscriptLine ann={ann} variantId={v.variant_id} onTranscript={onTranscript} />}
       <div className="text-xs text-muted-foreground">
         from <SeqText text={v.input} className="font-mono" />
         {v.lifted_from && <> · lifted from <SeqText text={v.lifted_from} /></>}
         {v.kind === 'cnv' || v.kind === 'sv' || v.kind === 'tr'
           ? !v.precise && <> · breakpoints uncertain{cnvRange(v.outer_start, v.inner_start, v.pos)}{cnvRange(v.inner_end, v.outer_end, v.end)}</>
-          : !v.left_aligned && <> · not left-aligned (no reference available)</>}
+          : v.as_written ? <> · taken as written in the VCF (REF not re-checked{v.ref.length !== v.alt.length && ', not re-aligned'})</>
+          : !v.left_aligned && v.ref.length !== v.alt.length && <> · not left-aligned (no reference available)</>}
       </div>
       <GenomeLinks v={v} omim={ann?.omim} gene={gene} />
       {v.ref_matches_genome === false && (
@@ -146,18 +141,101 @@ function VariantHeader({ v, gene, hgvsc, hgvsp, ann }: {
   )
 }
 
-// Which transcript the c. and p. notation is on: the MANE Select transcript (RefSeq and Ensembl
-// have the same sequence) when there is one, otherwise the transcript VEP picked and why.
-function TranscriptLine({ ann }: { ann: VariantResult['annotations'] }) {
-  const mane = ann.transcript_basis === 'MANE Select' || !!ann.mane_select
+// Which transcript the interpretation (c. and p. notation, PVS1, protein tools) is on: the one where the
+// variant has the highest impact, MANE Select on a tie, or one chosen for a rerun. When that is not MANE
+// Select, the MANE transcript's own notation stays in view. Other transcripts can be picked to rerun on.
+export type OnTranscript = (variantId: string, transcript: string | null) => void
+
+const short = (x?: string) => x?.split(':').pop()
+const terms = (c: string[]) => c.map((t) => t.replace(/_/g, ' ')).join(', ') || 'no consequence'
+
+function TranscriptLine({ ann, variantId, onTranscript }: {
+  ann: VariantResult['annotations']; variantId: string; onTranscript?: OnTranscript
+}) {
+  const [open, setOpen] = useState(false)
+  const refseq = ann.mane_select || ann.mane_plus_clinical
+  const tag = ann.mane_select ? 'MANE Select' : ann.mane_plus_clinical ? 'MANE Plus Clinical' : null
+  const others = (ann.transcripts ?? []).filter((t) => t.transcript.split('.')[0] !== ann.transcript?.split('.')[0])
+  const chosen = ann.transcript_basis === 'chosen for this run'
+  const mane = ann.mane
   return (
-    <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-      Reference transcript:{' '}
-      <span className="font-mono text-foreground">{ann.mane_select ? `${ann.mane_select} / ${ann.transcript}` : ann.transcript}</span>
-      {ann.protein_id && <> (protein <span className="font-mono">{ann.protein_id}</span>)</>}
-      {mane && ' · MANE Select'}
-      {!mane && ann.transcript_basis && (
-        <> · <span className="text-amber-700 dark:text-amber-400">{ann.transcript_basis}, not MANE Select</span></>
+    <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      <div>
+        Transcript:{' '}
+        <span className="font-mono text-foreground">{refseq ? `${refseq} / ${ann.transcript}` : ann.transcript}</span>
+        {ann.protein_id && <> (protein <span className="font-mono">{ann.protein_id}</span>)</>}
+        {tag && ` · ${tag}`}
+        {ann.transcript_basis && <> · {ann.transcript_basis}</>}
+      </div>
+      {(ann.protein_source || ann.uniprot_isoform) && (
+        <div className={ann.protein_source?.unconfirmed ? 'text-amber-700 dark:text-amber-400' : undefined}>
+          Protein tools used:{' '}
+          {ann.protein_source
+            ? <><span className="font-mono">{ann.protein_source.source} {ann.protein_source.id}</span> ({ann.protein_source.length} aa)</>
+            : 'no sequence fetched yet'}
+          {ann.uniprot_isoform && <> · UniProt isoform <span className="font-mono">{ann.uniprot_isoform}</span></>}
+          {ann.protein_source?.unconfirmed &&
+            ` · UniProt's canonical isoform, not confirmed to be the protein of ${ann.transcript}; only the wildtype residue was checked`}
+        </div>
+      )}
+      {mane?.transcript && (
+        <div className="text-amber-700 dark:text-amber-400">
+          Not the MANE Select transcript. MANE Select{' '}
+          <span className="font-mono">{mane.refseq ? `${mane.refseq} / ${mane.transcript}` : mane.transcript}</span>:{' '}
+          {mane.hgvsc ? <SeqText text={short(mane.hgvsc)!} /> : null}{mane.hgvsp ? <> <SeqText text={short(mane.hgvsp)!} /></> : null}
+          {' '}({terms(mane.consequence)})
+        </div>
+      )}
+      {(others.length > 0 || chosen) && (
+        <div className="flex flex-wrap gap-x-3">
+          {others.length > 0 && (
+            <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
+              className="underline underline-offset-2 hover:text-foreground">
+              {open ? 'Hide other transcripts' : `Other transcripts (${others.length})`}
+            </button>
+          )}
+          {chosen && onTranscript && (
+            <button type="button" onClick={() => onTranscript(variantId, null)} className="underline underline-offset-2 hover:text-foreground">
+              Rerun on the highest-impact transcript
+            </button>
+          )}
+        </div>
+      )}
+      {open && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left">
+            <thead>
+              <tr className="border-b"><th className="py-1 pr-3 font-medium">Transcript</th><th className="py-1 pr-3 font-medium">Consequence</th>
+                <th className="py-1 pr-3 font-medium">HGVS</th>{onTranscript && <th />}</tr>
+            </thead>
+            <tbody>
+              {others.map((t) => (
+                <tr key={t.transcript} className="border-b align-top last:border-0">
+                  <td className="py-1 pr-3">
+                    <span className="font-mono text-foreground">{t.transcript}</span>
+                    {t.gene && <> <i>{t.gene}</i></>}
+                    {(t.mane_select || t.mane_plus_clinical || t.canonical) && (
+                      <div>{[t.mane_select && 'MANE Select', t.mane_plus_clinical && 'MANE Plus Clinical', t.canonical && 'canonical']
+                        .filter(Boolean).join(', ')}{t.refseq && <> · <span className="font-mono">{t.refseq}</span></>}</div>
+                    )}
+                    {t.biotype && t.biotype !== 'protein_coding' && <div>{t.biotype.replace(/_/g, ' ')}</div>}
+                  </td>
+                  <td className="py-1 pr-3">{terms(t.consequence)}{t.impact && <div>{t.impact.toLowerCase()} impact</div>}</td>
+                  <td className="whitespace-nowrap py-1 pr-3 font-mono">{t.hgvsc && <div><SeqText text={short(t.hgvsc)!} /></div>}
+                    {t.hgvsp && <div><SeqText text={short(t.hgvsp)!} /></div>}</td>
+                  {onTranscript && (
+                    <td className="py-1 text-right">
+                      <Button variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => onTranscript(variantId, t.transcript)}
+                        title="Interpret the variant again on this transcript: every tool, the criteria and the class">
+                        Rerun on this
+                      </Button>
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   )
@@ -174,11 +252,11 @@ function VcfLink({ href }: { href: string }) {
 }
 
 // The class badge is always top right; the variant text wraps in the column beside it.
-function ResultHeader({ r, report }: { r: VariantResult; report?: string }) {
+function ResultHeader({ r, report, onTranscript }: { r: VariantResult; report?: string; onTranscript?: OnTranscript }) {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
       <div className="min-w-0">
-        <VariantHeader v={r.variant} gene={r.annotations.gene} hgvsc={r.annotations.hgvsc} hgvsp={r.annotations.hgvsp} ann={r.annotations} />
+        <VariantHeader v={r.variant} gene={r.annotations.gene} hgvsc={r.annotations.hgvsc} hgvsp={r.annotations.hgvsp} ann={r.annotations} onTranscript={onTranscript} />
       </div>
       {r.acmg && (
         <div className="flex max-w-[14rem] flex-col items-end gap-1 text-right">
@@ -186,12 +264,24 @@ function ResultHeader({ r, report }: { r: VariantResult; report?: string }) {
             {r.acmg.classification}
             <InfoTip inherit text={explain(r.acmg.classification)} label={`About ${r.acmg.classification}`} />
           </span>
-          {!!r.acmg.manual_count && r.acmg.auto && (
-            <span className="text-xs text-sky-700 dark:text-sky-400"
-              title="The class counts clinical evidence a curator added (marked manual under ACMG criteria).">
-              With clinical evidence · rules alone: {r.acmg.auto.rules_classification ?? r.acmg.auto.classification}
+          {r.acmg.override && (
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-orange-800 dark:text-orange-400"
+              title={`A curator set this class by hand: ${r.acmg.override.reason}. It is kept when the variant is rerun; remove it in Notes.`}>
+              <UserPen className="h-3 w-3 shrink-0" /> Manual class · computed: {r.acmg.override.computed}
             </span>
           )}
+          {!!r.acmg.manual_count && r.acmg.auto && (() => {
+            const alone = r.acmg.auto.rules_classification ?? r.acmg.auto.classification
+            const counted = r.acmg.rules_classification ?? r.acmg.classification
+            return (
+              <span className="text-xs text-orange-800 dark:text-orange-400"
+                title={alone === counted
+                  ? 'The clinical evidence a curator added is counted (marked manual under ACMG criteria), but it does not reach the next class threshold: the automatically retrieved evidence alone gives the same class. Add more evidence or set a manual class in Notes.'
+                  : `The class above counts the clinical evidence a curator added (marked manual under ACMG criteria). The evidence the tools retrieved automatically, without it, gives ${alone}.`}>
+                {alone === counted ? 'Curator evidence counted · class unchanged' : <>Includes curator evidence<span className="block">Automatically retrieved evidence alone: {alone}</span></>}
+              </span>
+            )
+          })()}
           {r.acmg.classified_by === 'clinvar_expert' && (
             <span className="text-xs text-muted-foreground"
               title="A ClinGen expert panel (3 stars) or practice guideline (4 stars) in ClinVar has classified this variant with the full evidence, so its class is given. The criteria below are the rules' own.">
@@ -305,7 +395,7 @@ function ScoreTable({ scores }: { scores: Score[] }) {
                 <div className="text-muted-foreground"><Term>{s.name}</Term></div>
                 {s.threshold && <div className="text-xs text-muted-foreground/80">{s.threshold}</div>}
               </td>
-              <td className="py-1.5 pr-3 font-mono text-xs break-words" title={s.display !== shortSeq(s.display) ? s.display : undefined}>{shortSeq(s.display)}</td>
+              <td className="py-1.5 pr-3 font-mono text-xs [overflow-wrap:anywhere]" title={s.display !== shortSeq(s.display) ? s.display : undefined}>{shortSeq(s.display)}</td>
               <td className="py-1.5 pr-3"><Chip direction={s.direction}>{s.direction}</Chip></td>
               <td className="py-1.5 font-mono text-xs">{s.acmg ? <Term>{s.acmg}</Term> : '–'}</td>
             </tr>
@@ -515,22 +605,25 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
           </div>
         </>
       ) : (
-        <p className="text-sm text-muted-foreground">No ACMG criteria were applied: no model ran for this variant.</p>
+        <p className="text-sm text-muted-foreground">No ACMG criteria were applied to this variant.</p>
       )}
 
       {r.acmg?.categories ? (
         <div className="space-y-1.5 border-t pt-3 text-sm">
           {r.acmg.categories.map((g) => {
             const applied = criteria.filter((c) => g.criteria.includes(c.code))
-            const present = g.sources.filter((src) => src === 'PubMed' ? r.literature.length > 0 : r.scores.some((s) => s.tool === src))
+            const present = g.sources.filter((src) => r.scores.some((s) => s.tool === src))
             return (
               <div key={g.name} className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[13rem_1fr]">
                 <span className="text-muted-foreground">{g.name}</span>
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                  {applied.length ? chips(applied) : <span className="text-xs text-muted-foreground">no criterion met</span>}
-                  <span className="text-xs text-muted-foreground">
-                    {present.length ? `from ${present.join(', ')}` : 'no data'}
-                  </span>
+                  {applied.length ? chips(applied) : <span className="text-xs text-muted-foreground">{g.note ?? 'no criterion met'}</span>}
+                  {(present.length > 0 || !g.note) && (
+                    <span className="text-xs text-muted-foreground">
+                      {present.length ? `from ${present.join(', ')}` : 'no data'}
+                    </span>
+                  )}
+                  {applied.length > 0 && g.note && <span className="basis-full text-xs text-muted-foreground">{g.note}</span>}
                 </div>
               </div>
             )
@@ -553,26 +646,6 @@ function EvidenceSummary({ r }: { r: VariantResult }) {
   )
 }
 
-// PMIDs in the summary become links.
-function withPmidLinks(text: string): ReactNode[] {
-  return text.split(/(PMID:?\s*\d+)/g).map((part, i) => {
-    const pmid = part.match(/^PMID:?\s*(\d+)$/)?.[1]
-    return pmid
-      ? <a key={i} href={`https://pubmed.ncbi.nlm.nih.gov/${pmid}/`} target="_blank" rel="noreferrer" className="underline">{part}</a>
-      : part
-  })
-}
-
-// What the rules counted from a paper (functional result, patients, de novo, segregation).
-function facts(p: LiteratureOpinion): string {
-  return [
-    p.functional && p.functional !== 'none' ? `functional study, ${p.functional}` : '',
-    p.probands ? `${p.probands} affected patient${p.probands === 1 ? '' : 's'}` : '',
-    p.de_novo && p.de_novo !== 'none' ? `de novo (${p.de_novo})` : '',
-    p.meioses ? `${p.meioses} segregating meioses` : '',
-  ].filter(Boolean).join(' · ')
-}
-
 // The literature searches behind the paper list (PubMed, LitVar2), each linking to the same papers on PubMed.
 function LiteratureQueries({ queries }: { queries: LiteratureQuery[] }) {
   if (!queries.length) return null
@@ -592,38 +665,26 @@ function LiteratureQueries({ queries }: { queries: LiteratureQuery[] }) {
   )
 }
 
-function LiteratureList({ papers, summary, queries = [] }: { papers: LiteratureOpinion[]; summary?: string | null; queries?: LiteratureQuery[] }) {
+function LiteratureList({ papers, queries = [] }: { papers: LiteraturePaper[]; queries?: LiteratureQuery[] }) {
   if (!papers.length) return (
     <div className="space-y-2">
       <p className="text-sm text-muted-foreground">LitVar2 links no papers to this variant.</p>
       <LiteratureQueries queries={queries} />
     </div>
   )
-  const order = { pathogenic: 0, benign: 1, uncertain: 2, not_about_variant: 3 }
-  const rank = (p: LiteratureOpinion) => (p.stance ? order[p.stance] : 4)
   return (
     <div className="space-y-3">
       <LiteratureQueries queries={queries} />
-      {summary
-        ? <p className="text-sm">{withPmidLinks(summary)}</p>
-        : <p className="text-xs text-muted-foreground">No model is configured, so the papers are listed without a summary.</p>}
       <ul className="space-y-2 text-sm">
-        {[...papers].sort((a, b) => rank(a) - rank(b)).map((p) => {
-          const [label, direction] = p.stance ? STANCE_LABEL[p.stance] : [null, null]
-          return (
-            <li key={p.pmid} className="space-y-0.5">
-              <div className="flex flex-wrap items-baseline gap-2">
-                {label && <Chip direction={direction}>{label}</Chip>}
-                <a href={p.link} target="_blank" rel="noreferrer" className="underline">PMID {p.pmid}</a>
-                {p.year && <span className="text-xs text-muted-foreground">{p.year}{p.journal ? `, ${p.journal}` : ''}</span>}
-              </div>
-              {p.title && <div className="text-xs text-muted-foreground">{p.title}</div>}
-              {p.finding && <div>{p.finding}</div>}
-              {facts(p) && <div className="text-xs text-muted-foreground">Counted: {facts(p)}</div>}
-              {!p.retrieved && <div className="text-xs text-destructive">This PMID was not in the search results; check it.</div>}
-            </li>
-          )
-        })}
+        {papers.map((p) => (
+          <li key={p.pmid} className="space-y-0.5">
+            <div className="flex flex-wrap items-baseline gap-2">
+              <a href={p.link} target="_blank" rel="noreferrer" className="underline">PMID {p.pmid}</a>
+              {p.year && <span className="text-xs text-muted-foreground">{p.year}{p.journal ? `, ${p.journal}` : ''}</span>}
+            </div>
+            {p.title && <div className="text-xs text-muted-foreground">{p.title}</div>}
+          </li>
+        ))}
       </ul>
     </div>
   )
@@ -653,7 +714,7 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
             <span className="w-36 shrink-0 font-mono text-xs pt-0.5">
               <Term>{c.code}</Term>{c.points != null ? ` (${fmtPoints(c.points)})` : c.strength ? ` (${c.strength.replace('_', ' ')})` : ''}
               {c.manual && (
-                <span className="ml-1 rounded-xs border border-sky-600/40 bg-sky-100 px-1 font-sans text-[10px] text-sky-900 dark:bg-sky-950 dark:text-sky-200"
+                <span className="ml-1 rounded-xs border border-orange-700/40 bg-orange-100 px-1 font-sans text-[10px] text-orange-900 dark:bg-orange-950 dark:text-orange-200"
                   title="Clinical evidence added by a curator">manual</span>
               )}
             </span>
@@ -692,13 +753,14 @@ function AcmgCriteria({ r }: { r: VariantResult }) {
 }
 
 // Score tab: the verdict and everything behind it. The class, every tool's raw
-// score against its threshold, what the papers say, what the model concluded,
-// the report, and (collapsed) every step the job took. A VCF first shows a ranked
+// score against its threshold, the criteria the rules applied, the papers found,
+// and (collapsed) every step the job took. A VCF first shows a ranked
 // list; clicking a variant opens its full result.
-export function ScoreView({ results, pending, events, ruleSet, selected, onSelect, onRerun, onRefresh, onCurated, jobId }: {
+export function ScoreView({ results, pending, events, ruleSet, selected, onSelect, onRerun, onRefresh, onCurated, onTranscript, jobId, share }: {
   results: VariantResult[]; pending: NormalizedVariant[]; events: JobEvent[]; ruleSet: RuleSet
   selected: string | null; onSelect: (variantId: string | null) => void; onRerun?: Rerun; jobId?: string | null
-  onRefresh?: (variantId: string) => void; onCurated?: (r: VariantResult) => void
+  onRefresh?: (variantId: string) => void; onCurated?: (r: VariantResult) => void; onTranscript?: OnTranscript
+  share?: ReactNode  // Share analysis button, left of Collapse all / Expand all
 }) {
   // Show the assessment for the rule set picked in the sidebar (older saved jobs only have the default one).
   const shown = results.map((r) => ({ ...r, acmg: r.acmg_by_framework?.[ruleSet] ?? r.acmg }))
@@ -717,11 +779,13 @@ export function ScoreView({ results, pending, events, ruleSet, selected, onSelec
           ← All variants ({pending.length || results.length})
         </button>
       )}
+      {bulk && !open && share && <div className="flex">{share}</div>}
       {bulk && !open && <VariantList results={shown} pending={pending} events={events} onOpen={onSelect} ruleSet={ruleSet}
         vcf={jobId && results.length > 0 && events.some((e) => e.type === 'vcf_parsed') ? annotatedVcfUrl(jobId, ruleSet) : undefined} />}
       {(bulk ? (open ? [open] : []) : shown).length > 0 && (
-        <CollapseGroup label="score sections">{(bulk ? (open ? [open] : []) : shown).map((r) => (
+        <CollapseGroup label="score sections" leading={share}>{(bulk ? (open ? [open] : []) : shown).map((r) => (
           <VariantSection key={r.variant.build_variant_id} r={r} onRerun={onRerun} onRefresh={onRefresh} onCurated={onCurated}
+            onTranscript={onTranscript}
             report={jobId ? reportUrl(jobId, r.variant.variant_id, ruleSet) : undefined} />
         ))}</CollapseGroup>
       )}
@@ -794,13 +858,17 @@ function FailedTools({ r, onRerun }: { r: VariantResult; onRerun?: Rerun }) {
   )
 }
 
-function VariantSection({ r, onRerun, onRefresh, onCurated, report }: {
-  r: VariantResult; onRerun?: Rerun; onRefresh?: (variantId: string) => void; onCurated?: (r: VariantResult) => void; report?: string
+function VariantSection({ r, onRerun, onRefresh, onCurated, onTranscript, report }: {
+  r: VariantResult; onRerun?: Rerun; onRefresh?: (variantId: string) => void; onCurated?: (r: VariantResult) => void
+  onTranscript?: OnTranscript; report?: string
 }) {
   return (
     <section className="min-w-0 break-words rounded-lg border bg-card p-4 space-y-5">
-      <ResultHeader r={r} report={report} />
+      <ResultHeader r={r} report={report} onTranscript={onTranscript} />
+      <InvolvedGenes r={r} />
+      <PseudogeneWarning r={r} />
       <StoredPanel r={r} onRerun={onRefresh} onCurated={onCurated} />
+      {r.database && <ModelScorePanel variantId={r.variant.variant_id} />}
       <FailedTools r={r} onRerun={onRerun} />
       <EvidenceSummary r={r} />
       <Section title="Scores">
@@ -810,20 +878,12 @@ function VariantSection({ r, onRerun, onRefresh, onCurated, report }: {
         <AcmgCriteria r={r} />
       </Section>
       <Section title="Literature">
-        <LiteratureList papers={r.literature} summary={r.literature_summary} queries={r.literature_queries} />
+        <LiteratureList papers={r.literature} queries={r.literature_queries} />
       </Section>
-      {r.report && (
-        <Section title="Report">
-          <Markdown text={r.report} />
-        </Section>
-      )}
       <details>
         <summary className="cursor-pointer text-sm font-medium">All evidence ({r.evidence.length})</summary>
         <div className="mt-2"><EvidenceList evidence={r.evidence} /></div>
       </details>
-      {r.errors.map((e) => (
-        <Dismissible key={e} className="text-xs text-destructive"><LongText text={e} /></Dismissible>
-      ))}
     </section>
   )
 }
@@ -874,13 +934,36 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
     const i = CLASS_RANK.indexOf(r.acmg?.classification ?? '')
     return i < 0 ? CLASS_RANK.length : i
   }
-  const ranked = [...results].sort((a, b) => rank(a) - rank(b) || resultPoints(b) - resultPoints(a))
   const done = new Set(results.map((r) => r.variant.variant_id))
   const failed = new Map(events.filter((e) => e.type === 'variant_error').map((e) => [e.variant_id as string, e.error as string]))
   const waiting = pending.filter((v) => !done.has(v.variant_id))
   const started = new Set(events.filter((e) => e.type === 'variant_started').map((e) => e.variant_id as string))
   const finished = events.some((e) => e.type === 'job_finished')
   const counts = CLASS_RANK.map((c) => [c, results.filter((r) => r.acmg?.classification === c).length] as const).filter(([, n]) => n)
+  // The metaclassifier model in use scores the interpreted variants that are in the variant database.
+  const stored = results.filter((r) => r.database).map((r) => r.variant.variant_id)
+  const scores = useModelScores(stored)
+  // By class and points; or by the metaclassifier's P(pathogenic), unscored variants last.
+  const [byModel, setByModel] = useState<'off' | 'desc' | 'asc'>('off')
+  const prob = (r: VariantResult) => scores?.scores.get(r.variant.variant_id)?.probability
+  // Classes switched off with their badge in the header; clicking the badge again brings them back.
+  const [hidden, setHidden] = useState<Set<string>>(new Set())
+  const toggle = (c: string) => setHidden((h) => {
+    const next = new Set(h)
+    if (!next.delete(c)) next.add(c)
+    return next
+  })
+  const ranked = results.filter((r) => !hidden.has(r.acmg?.classification ?? '')).sort((a, b) => {
+    if (byModel !== 'off' && scores) {
+      const x = prob(a), y = prob(b)
+      if (x !== undefined || y !== undefined) {
+        if (x === undefined) return 1
+        if (y === undefined) return -1
+        if (x !== y) return byModel === 'desc' ? y - x : x - y
+      }
+    }
+    return rank(a) - rank(b) || resultPoints(b) - resultPoints(a)
+  })
   return (
     <section className="rounded-lg border bg-card" aria-label="Variants">
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b px-4 py-3">
@@ -889,7 +972,11 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
         </h3>
         <span className="flex flex-wrap gap-1.5 text-xs">
           {counts.map(([c, n]) => (
-            <span key={c} className={`rounded-xs px-2 py-0.5 ${CLASS_STYLE[c] ?? 'border'}`}>{CLASS_SHORT[c]} {n}</span>
+            <button key={c} type="button" onClick={() => toggle(c)} aria-pressed={!hidden.has(c)}
+              title={hidden.has(c) ? `Show ${c} variants` : `Hide ${c} variants`}
+              className={`rounded-xs px-2 py-0.5 outline-none transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring ${CLASS_STYLE[c] ?? 'border'} ${hidden.has(c) ? 'opacity-30' : ''}`}>
+              {CLASS_SHORT[c]} {n}
+            </button>
           ))}
           {vcf && <VcfLink href={vcf} />}
         </span>
@@ -903,6 +990,16 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
               <th className="px-2 py-2 font-normal">Class</th>
               <th className="px-2 py-2 text-right font-normal">{ruleSet === 'clingen' ? 'Points' : 'Criteria'}</th>
               <th className="px-4 py-2 font-normal">ClinVar</th>
+              {scores && (
+                <th className="px-4 py-2 font-normal">
+                  <button type="button" className="inline-flex items-center gap-0.5 hover:text-foreground"
+                    title={`Sort on P(pathogenic) from the metaclassifier “${scores.model.name}” (most pathogenic first, then most benign first, then back to class); “trained on”: in-sample, not an independent prediction`}
+                    onClick={() => setByModel((m) => (m === 'off' ? 'desc' : m === 'desc' ? 'asc' : 'off'))}>
+                    Model
+                    {byModel === 'desc' ? <ArrowDown className="h-3 w-3" /> : byModel === 'asc' ? <ArrowUp className="h-3 w-3" /> : null}
+                  </button>
+                </th>
+              )}
             </tr>
           </thead>
           <tbody>
@@ -927,6 +1024,8 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
                     {r.acmg
                       ? <span className={`whitespace-nowrap rounded-xs px-2 py-0.5 text-xs font-medium ${CLASS_STYLE[r.acmg.classification] ?? 'border'}`}>{r.acmg.classification}</span>
                       : <span className="text-xs text-muted-foreground">–</span>}
+                    {r.acmg?.override && <span title={`Manual class; computed: ${r.acmg.override.computed}`}>
+                      <UserPen className="h-3.5 w-3.5 text-orange-700 dark:text-orange-400" aria-label="Manual class" /></span>}
                     {r.database && <StaleMark info={r.database} />}
                     </span>
                     {!!r.failed_tools?.length && (
@@ -944,6 +1043,7 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
                         </span>
                       : '–'}
                   </td>
+                  {scores && <td className="px-4 py-2"><ModelScoreCell scores={scores} variantId={r.variant.variant_id} /></td>}
                 </tr>
               )
             })}
@@ -953,7 +1053,7 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
                 <td className="max-w-[22rem] px-2 py-2">
                   <span className="block truncate font-mono text-xs" title={v.build_variant_id}>{shortSeq(v.build_variant_id)}</span>
                 </td>
-                <td className="px-2 py-2 text-xs" colSpan={4}>
+                <td className="px-2 py-2 text-xs" colSpan={scores ? 5 : 4}>
                   {failed.has(v.variant_id)
                     ? <span className="text-destructive">Failed: <LongText text={failed.get(v.variant_id) ?? ''} max={120} /></span>
                     : finished ? 'Not interpreted' : started.has(v.variant_id) ? <>Scoring<Dots /></> : 'Waiting'}
@@ -968,7 +1068,6 @@ function VariantList({ results, pending, events, onOpen, ruleSet, vcf }: {
 }
 
 function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error' | 'muted' } {
-  const agent = (e.agent as string) ?? ''
   switch (e.type) {
     case 'normalizing':
       return { title: `Normalizing ${clip(e.input as string)}` }
@@ -980,33 +1079,25 @@ function describe(e: JobEvent): { title: string; detail?: string; tone?: 'error'
       return { title: `Could not normalize ${clip(e.input as string)}`, detail: `${e.error as string}\n\nInput: ${e.input as string}`, tone: 'error' }
     case 'variant_started':
       return { title: `Interpreting ${shortSeq(e.variant_id as string)} (${(e.index as number) + 1}/${e.total as number})` }
-    case 'agent_started':
-      return { title: `Agent ${agent} started`, detail: `${e.model as string} · tools: ${(e.tools as string[]).join(', ') || 'none'}` }
-    case 'agent_note':
-      return { title: `${agent} says`, detail: e.text as string, tone: 'muted' }
     case 'tool_call':
-      return { title: `${agent} → ${e.skill as string}`, detail: Object.keys(e.arguments as object).length ? JSON.stringify(e.arguments) : undefined }
+      if (e.from_batch) return { title: `${e.skill as string}: answer from the batch request (no new call)` }
+      return { title: `Running ${e.skill as string}`, detail: Object.keys(e.arguments as object).length ? JSON.stringify(e.arguments) : undefined }
     case 'tool_result': {
       if (!e.ok) return { title: `${e.skill as string} failed`, detail: e.error as string, tone: 'error' }
       const ev = e.evidence as Evidence[]
       return { title: `${e.skill as string} returned ${ev.length} finding(s)`, detail: ev.map((x) => `• ${x.summary}`).join('\n'), tone: 'muted' }
     }
-    case 'agent_retry':
-      return { title: `${agent} output invalid, retrying`, detail: e.error as string, tone: 'error' }
-    case 'agent_output':
-      return { title: `${agent} finished`, detail: typeof e.output === 'string' ? e.output : JSON.stringify(e.output, null, 1), tone: 'muted' }
-    case 'agent_error':
-      return { title: `${agent} failed`, detail: e.error as string, tone: 'error' }
     case 'acmg_rules': {
       const a = e.acmg as AcmgAssessment
       return { title: `Rules applied: ${a.criteria.map((c) => c.code + (c.strength ? `_${c.strength}` : '')).join(', ') || 'no criteria'} → ${a.classification}` }
     }
     case 'batch_preloaded':
-    case 'llm_unavailable':
     case 'notice':
       return { title: e.message as string, tone: 'muted' }
     case 'variant_result':
       return { title: e.from_database ? `${shortSeq(e.variant_id as string)} taken from the variant database` : `Done with ${shortSeq(e.variant_id as string)}` }
+    case 'shared_analysis':
+      return { title: `Opened from a shared analysis${e.file ? ` (${e.file as string})` : ''}, exported ${(e.exported_at as string).slice(0, 10)}; no tool was run` }
     case 'variant_from_database':
       return { title: `${shortSeq(e.variant_id as string)} is in the variant database (annotated ${fmtDate(e.updated_at as number)}${e.stale ? ', out of date' : ''}); no service called` }
     case 'job_error':

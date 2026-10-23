@@ -27,6 +27,7 @@ class NormalizedOut(BaseModel):
     lifted_from: Optional[str]
     ref_matches_genome: Optional[bool]
     left_aligned: bool
+    as_written: bool = False
     warnings: List[str]
     # CNVs only (normalization/sv.py): last affected base, DEL or DUP, copy number
     end: Optional[int] = None

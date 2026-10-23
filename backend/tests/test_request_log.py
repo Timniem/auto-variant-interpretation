@@ -150,30 +150,6 @@ class RequestLogTests(unittest.TestCase):
         self.assertIn("test_request_log.py", text)
         self.assertEqual(request_log.describe_error(ValueError("bad")), "ValueError: bad")
 
-    def test_llm_sdk_calls_work_and_are_logged(self):
-        # Regression: a plain-httpx transport inside the SDK's own httpx fork failed with a bare AssertionError.
-        try:
-            import openai
-        except ImportError:
-            self.skipTest("openai not installed")
-        http = request_log.sdk_http_client(openai)
-        httpmod = sys.modules[type(http._transport).__module__.split(".")[0]]  # httpx or the SDK's fork
-        body = {"id": "x", "object": "chat.completion", "created": 0, "model": "m",
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}]}
-        http._transport = httpmod.MockTransport(lambda req: httpmod.Response(200, json=body))
-        client = openai.AsyncOpenAI(api_key="sk-secret", base_url="http://llm.local/v1", http_client=http)
-
-        async def go():
-            return await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
-
-        reply = asyncio.run(go())
-        self.assertEqual(reply.choices[0].message.content, "hi")
-        line = self.capture.lines[-1][1]
-        self.assertIn("POST", line)
-        self.assertIn(" 200 ", line)
-        self.assertIn("http://llm.local/v1/chat/completions", line)
-        self.assertNotIn("sk-secret", line)
-
     def test_level_from_env_wins(self):
         with mock.patch.dict(os.environ, {"VARIANT_INTERPRETER_LOG_LEVEL": "debug"}):
             self.assertEqual(request_log.level_name(), "DEBUG")

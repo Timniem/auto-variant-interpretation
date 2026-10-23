@@ -4,25 +4,67 @@ reruns, and opening a stored variant without annotating it again (variant_db.py)
 import asyncio
 import time
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 import jobs
 import variant_db
 from agents.chain import load_chain
 from normalization.sv import structural_chain
+from services import export
 from skills import CaseContext
 
 router = APIRouter(tags=["variants"])
-MAX_RERUN = jobs.MAX_VCF_VARIANTS
+MAX_RERUN = jobs.VCF_CHUNK
 
 
 @router.get("/variants")
 async def list_variants() -> Dict[str, Any]:
     """Every stored variant with its type, gene, class, dates, comment and evidence; the browser filters."""
     return await asyncio.to_thread(variant_db.listing)
+
+
+class ExportRequest(BaseModel):
+    variant_ids: Optional[List[str]] = None  # None: every stored variant
+    format: Literal["csv", "tsv", "jsonl"] = "csv"
+    rule_set: Optional[str] = None  # the class and criteria under this rule set (default: the default one)
+    include_notes: bool = False  # curator comments and evidence notes, which can hold patient context
+    columns: Optional[List[str]] = None  # the table's columns to write (None: all); variant_id is always written
+    full_record: bool = True  # JSON Lines: the full stored record next to the row
+
+
+EXPORT_TYPES = {"csv": "text/csv", "tsv": "text/tab-separated-values", "jsonl": "application/x-ndjson"}
+
+
+class ExportColumnsRequest(BaseModel):
+    variant_ids: Optional[List[str]] = None
+    rule_set: Optional[str] = None
+
+
+@router.post("/variants/export/columns")
+async def export_columns(req: ExportColumnsRequest) -> Dict[str, Any]:
+    """The export's columns in groups (identifiers, scores, criteria ...), as these variants would have them,
+    for the export dialog's picker."""
+    records = await asyncio.to_thread(variant_db.export_records, req.variant_ids)
+    return {"groups": await asyncio.to_thread(export.column_groups, records, req.rule_set)}
+
+
+@router.post("/variants/export")
+async def export_variants(req: ExportRequest) -> Response:
+    """Stored variants with their annotations, for analysis outside the app (services/export.py): a table with
+    one row per variant (CSV or TSV) or the full stored record per variant (JSON Lines)."""
+    records = await asyncio.to_thread(variant_db.export_records, req.variant_ids)
+    if req.format == "jsonl":
+        text = await asyncio.to_thread(export.jsonl, records, req.rule_set, req.include_notes, req.columns, req.full_record)
+    else:
+        text = await asyncio.to_thread(export.table, records, req.rule_set, req.include_notes, "\t" if req.format == "tsv" else ",",
+                                       req.columns)
+    name = f"variants-{time.strftime('%Y%m%d-%H%M')}.{req.format}"
+    return Response(text, media_type=f"{EXPORT_TYPES[req.format]}; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Variant-Count": str(len(records))})
 
 
 @router.get("/variants/{variant_id}")
@@ -42,9 +84,15 @@ class EvidenceItem(BaseModel):
     reference: str = ""  # PMID, family or case number, lab report
 
 
+class ManualClass(BaseModel):
+    classification: Optional[str] = None  # a five-tier class; None or "" removes the manual class
+    reason: str = ""  # required with a class
+
+
 class Curation(BaseModel):
     comment: Optional[str] = None  # None: keep
     evidence: Optional[List[EvidenceItem]] = None  # None: keep; a list replaces all items
+    override: Optional[ManualClass] = None  # not sent: keep; {"classification": null} removes it
 
 
 @router.put("/variants/{variant_id}/curation")
@@ -52,7 +100,9 @@ async def put_curation(variant_id: str, req: Curation) -> Dict[str, Any]:
     """Set the comment and clinical evidence. Returns the variant's result with the evidence counted."""
     evidence = None if req.evidence is None else [e.model_dump() for e in req.evidence]
     try:
-        result = await asyncio.to_thread(variant_db.set_curation, variant_id, req.comment, evidence)
+        override = req.override.model_dump() if "override" in req.model_fields_set and req.override else (
+            None if "override" in req.model_fields_set else variant_db._KEEP)
+        result = await asyncio.to_thread(variant_db.set_curation, variant_id, req.comment, evidence, override)
     except KeyError:
         raise HTTPException(404, "not in the variant database")
     except ValueError as exc:
@@ -90,7 +140,7 @@ async def _run_stored(job: jobs.Job, variants: List[Any]) -> None:
 
 @router.post("/variants/rerun")
 async def rerun_variants(req: RerunRequest) -> Dict[str, str]:
-    """Annotate stored variants again (every tool, the papers and the model), as a new job in the history. The
+    """Annotate stored variants again (every tool and the papers), as a new job in the history. The
     comment and clinical evidence stay with each variant."""
     ids = list(dict.fromkeys(req.variant_ids))
     if not ids:
@@ -98,7 +148,8 @@ async def rerun_variants(req: RerunRequest) -> Dict[str, str]:
     if len(ids) > MAX_RERUN:
         raise HTTPException(422, f"at most {MAX_RERUN} variants at once")
     stored = await asyncio.to_thread(lambda: [_stored_case(v) for v in ids])
-    variants = [CaseContext.model_validate(s["case"]).variant for s in stored]
+    cases = [CaseContext.model_validate(s["case"]) for s in stored]
+    variants = [c.variant for c in cases]
     # The chain they were run with; structural variants pick their own anyway.
     chains = Counter(s["chain"] for s, v in zip(stored, variants) if not structural_chain(v) and s.get("chain"))
     chain = chains.most_common(1)[0][0] if chains else "default"
@@ -109,6 +160,7 @@ async def rerun_variants(req: RerunRequest) -> Dict[str, str]:
     label = variants[0].build_variant_id if len(variants) == 1 else f"Rerun of {len(variants)} variants"
     job = jobs._new_job("variant", chain, label)
     job.force = True
+    job.transcripts = {c.variant.variant_id: c.transcript for c in cases if c.transcript}  # a transcript chosen earlier stays
     job.task = asyncio.create_task(_run_stored(job, variants))
     return {"job_id": job.id}
 

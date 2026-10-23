@@ -1,13 +1,12 @@
-"""Apply ACMG/AMP criteria by fixed rules from the prefetched tool results and
-the facts extracted from the literature.
+"""Apply ACMG/AMP criteria by fixed rules from the prefetched tool results.
 
-No model decides anything here. The model only reads the papers and reports,
-per paper, what it found (functional effect, affected carriers, de novo,
-segregation); these rules turn the counts into criteria. Each criterion is met
+No model decides anything here. Each criterion is met
 when the evidence passes a threshold in RULES below, carries the guideline it
 comes from (`ref`), and says so when it departs from that guideline
 (`departure`). Every line of evidence counts once: all predictors together give
-one PP3 or BP4, MaveDB and the papers together one PS3 or BS3.
+one PP3 or BP4, all calibrated MaveDB assays together one PS3 or BS3.
+Criteria that need patients and families (PS2, PS4, PM6, PP1) or uncalibrated
+functional studies are added by the lab as manual evidence (services/manual_evidence.py).
 
 References:
   ACMG 2015   Richards et al., Genet Med 17:405 (criteria, strengths, Table 5 combining rules)
@@ -15,12 +14,14 @@ References:
   SVI de novo ClinGen SVI recommendation for de novo (PS2/PM6), v1.1: points per proband
   Tavtigian   Tavtigian et al. 2018 Genet Med 20:1054; 2020 Hum Mutat 41:1734 (Bayesian points)
   Pejaver     Pejaver et al. 2022, AJHG 109:2163 (REVEL/CADD PP3/BP4 strength levels)
+  Bergquist   Bergquist et al. 2025, Genet Med 27:101402 (AlphaMissense and other tools calibrated for PP3/BP4)
   Walker      Walker et al. 2023, AJHG 110:1046 (SpliceAI thresholds, PVS1 and PP3 together)
   Abou Tayoun Abou Tayoun et al. 2018, Hum Mutat 39:1517 (PVS1 decision tree)
   Brnich      Brnich et al. 2019, Genome Med 12:3 (PS3/BS3 strength from assay validation)
   Jarvik      Jarvik & Browning 2016, AJHG 98:1077 (PP1 strength from informative meioses)
 """
 
+import re
 from typing import Any, Dict, Iterable, List, Optional
 
 from skills import CaseContext, SkillResult
@@ -42,6 +43,14 @@ RULES: Dict[str, Any] = {
     "REVEL_BP4": [(0.003, "very_strong"), (0.052, "strong"), (0.183, "moderate"), (0.290, "supporting")],
     "CADD_PP3": [(28.1, "moderate"), (25.3, "supporting")],
     "CADD_BP4": [(17.3, "moderate"), (22.7, "supporting")],
+    # AlphaMissense, ClinGen calibration (Bergquist 2025); the 3-point bands are rounded down to the next ACMG level.
+    # Not the deciding tool: a second opinion that can hold back REVEL's call (see "computational_conflict").
+    "AlphaMissense_PP3": [(0.990, "strong"), (0.906, "moderate"), (0.792, "supporting")],
+    "AlphaMissense_BP4": [(0.099, "moderate"), (0.169, "supporting")],
+    # ClinGen asks for one missense tool chosen in advance (Pejaver 2022; REVEL here). "withhold": when the other
+    # calibrated tool (AlphaMissense) reaches the opposite evidence level, neither PP3 nor BP4 is applied (a
+    # cautious lab policy, not a ClinGen rule). "primary": REVEL alone decides, as ClinGen writes it.
+    "computational_conflict": "withhold",
     # SpliceAI max delta (Walker 2023)
     "SpliceAI_PP3": 0.2,
     "SpliceAI_BP4": 0.1,
@@ -49,15 +58,6 @@ RULES: Dict[str, Any] = {
     "PP2_missense_z": 3.09,
     # Walker 2023: PP3 is not added to PVS1 (at any strength) for the same predicted splice effect.
     "PP3_with_reduced_PVS1": False,
-    # Literature (counts summed over the papers the model read; the same patient may be in two papers)
-    # Functional studies in papers: Brnich 2019 sets the strength from the assay's validation, not the
-    # number of papers. That cannot be checked from an abstract, so papers give supporting at most.
-    "PS3_papers_strength": "supporting",
-    # Unrelated affected carriers (needs PM2 met): ACMG 2015 PS4 note 2 gives moderate for
-    # "multiple unrelated patients"; strong needs a case-control study, which the papers do not give.
-    "PS4_probands": [(2, "moderate")],
-    # Informative meioses for PP1 (Jarvik 2016, dominant: 3 supporting, 5 moderate, 7 strong)
-    "PP1_meioses": [(7, "strong"), (5, "moderate"), (3, "supporting")],
 }
 
 # The rule sets a user can pick in the sidebar; every job is scored with all of them.
@@ -77,13 +77,19 @@ SILENT = {"synonymous_variant", "intron_variant"}
 SPLICE_CANONICAL = {"splice_donor_variant", "splice_acceptor_variant"}
 PREDICTORS = ["REVEL", "CADD", "AlphaMissense", "SpliceAI", "SIFT", "PolyPhen-2", "AlphaGenome AVI"]
 
+# What a category row says when no rule can fill it: the papers are listed, not read, since the LLM summary was removed.
+CATEGORY_HINTS = {
+    "Functional": "only calibrated MaveDB assays are counted; add RNA or other functional studies as a curator",
+    "Patients and families": "needs case data (de novo, segregation, affected cases); add it as a curator",
+}
+
 # The evidence categories shown in the UI, each with the tools that feed it and the criteria it can give.
 CATEGORIES = [
     ("Population", ["gnomAD v4"], ["BA1", "BS1", "PM2"]),
     ("Null variant", ["PVS1 helper"], ["PVS1"]),
     ("Computational (counted once)", PREDICTORS, ["PP3", "BP4"]),
-    ("Functional", ["MaveDB", "PubMed"], ["PS3", "BS3"]),
-    ("Patients and families", ["PubMed"], ["PS4", "PS2", "PM6", "PP1"]),
+    ("Functional", ["MaveDB"], ["PS3", "BS3"]),
+    ("Patients and families", [], ["PS4", "PS2", "PM6", "PP1"]),
     ("Same residue", ["ClinVar"], ["PS1", "PM5"]),
     ("Protein and gene", ["Ensembl VEP", "gnomAD constraint", "ClinGen dosage"], ["PM4", "PP2"]),
 ]
@@ -148,12 +154,6 @@ def _score_skill(results: Iterable[SkillResult], tool: str) -> Optional[str]:
         if any(s.tool == tool for e in r.evidence for s in e.scores):
             return r.skill
     return None
-
-
-def _paper_sources(papers: List[Dict[str, Any]], results: Iterable[SkillResult]) -> List[Dict[str, Any]]:
-    base = (_source(results, "pubmed_literature") or [{}])[0]
-    return [{"name": f"PubMed {p['pmid']}", "url": p.get("link") or f"https://pubmed.ncbi.nlm.nih.gov/{p['pmid']}/",
-             "title": p.get("title"), "version": None, "accessed": p.get("accessed") or base.get("accessed")} for p in papers]
 
 
 def _clinvar_records(records: List[Dict[str, Any]], results: Iterable[SkillResult]) -> List[Dict[str, Any]]:
@@ -230,14 +230,8 @@ def expert_class(clinvar: Optional[Dict[str, Any]]) -> Optional[str]:
     return min(named, key=lambda c: abs(FIVE_TIER.index(c) - 2)) if named else None
 
 
-def _pmids(papers: List[Dict[str, Any]]) -> str:
-    return ", ".join(f"PMID {p['pmid']}" for p in papers)
-
-
-def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Optional[List[Dict[str, Any]]] = None,
-                framework: Optional[str] = None) -> Dict[str, Any]:
-    """`literature`: the model's per-paper facts (see agents/outputs.py LiteratureOpinion), about this variant only.
-    `framework`: a key of FRAMEWORKS; RULES["framework"] when not given."""
+def apply_rules(ctx: CaseContext, results: List[SkillResult], framework: Optional[str] = None) -> Dict[str, Any]:
+    """`framework`: a key of FRAMEWORKS; RULES["framework"] when not given."""
     framework = framework if framework in FRAMEWORKS else RULES["framework"]
     ann = ctx.annotations
     consequence = set(ann.get("consequence") or [])
@@ -280,7 +274,6 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
                     sources=gnomad_src)
     else:
         notes.append("No gnomAD result, so PM2, BS1 and BA1 were not evaluated.")
-    pm2_met = any(c["code"] == "PM2" for c in met)
 
     # Null variant
     null = _data(results, "pvs1_helper")
@@ -330,16 +323,39 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
             s = _band(cadd, RULES["CADD_BP4"], False)
             if s:
                 bp4.append((s, f"CADD {cadd:.1f}"))
+    am = _score(results, "AlphaMissense") if is_missense else None
+    computational_why = None
+    if is_missense and (pp3 or bp4):
+        primary = pp3[0][1] if pp3 else bp4[0][1]
+        am_pp3 = _band(am, RULES["AlphaMissense_PP3"], True) if am is not None else None
+        am_bp4 = _band(am, RULES["AlphaMissense_BP4"], False) if am is not None else None
+        conflict = (bp4 and am_pp3) or (pp3 and am_bp4)
+        if conflict and RULES["computational_conflict"] == "withhold":
+            code, other = (("BP4", f"PP3 level (>= {RULES['AlphaMissense_PP3'][-1][0]})") if bp4 else
+                           ("PP3", f"BP4 level (<= {RULES['AlphaMissense_BP4'][-1][0]})"))
+            notes.append(f"{code} not applied: {primary} points {'benign' if bp4 else 'pathogenic'}, but AlphaMissense "
+                         f"{am:.3f} reaches its ClinGen-calibrated {other}, so the calibrated predictors disagree and "
+                         "neither counts. This is the app's cautious policy; ClinGen's single-tool rule (Pejaver 2022) "
+                         f"would apply {code} {(bp4 or pp3)[0][0].replace('_', ' ')} from {primary.split(' ')[0]} alone.")
+            pp3, bp4 = [], []
+        else:
+            tool = primary.split(" ")[0]
+            agree = ("AlphaMissense agrees" if (pp3 and am_pp3) or (bp4 and am_bp4) else
+                     f"AlphaMissense {am:.3f} {'disagrees (counted anyway: computational_conflict is primary)' if conflict else 'is in its neutral range'}"
+                     if am is not None else "no AlphaMissense score")
+            computational_why = (f"{tool} decides, the one tool ClinGen asks to choose in advance (Pejaver 2022); {agree}. "
+                                 "SIFT and PolyPhen-2 are not calibrated and not counted")
     if splice is not None and splice >= RULES["SpliceAI_PP3"]:
         pp3.append(("supporting", f"SpliceAI {splice:.2f} predicts a splicing effect"))
     once = " Counted once for all predictors."
     predictor_src: List[Dict[str, Any]] = []
-    for tool in ("REVEL", "CADD", "SpliceAI"):
+    for tool in ("REVEL", "CADD", "AlphaMissense", "SpliceAI"):
         skill = _score_skill(results, tool)
         if skill and not any(x["name"] == SOURCE_NAMES.get(skill, skill) for x in predictor_src):
             predictor_src += _source(results, skill)
     if pp3 and pp3_blocked:
-        notes.append("PP3 not added on top of PVS1 (same predicted effect; Walker 2023).")
+        notes.append(f"PP3 not added: {'; '.join(why for _, why in pp3)}, but PVS1 already counts this predicted loss of "
+                     "function, and ClinGen SVI does not combine PP3 with PVS1 at any strength (Walker 2023).")
     elif pp3:
         best = max(pp3, key=lambda x: STRENGTH_ORDER.index(x[0]))
         add("PP3", best[0], "; ".join(why for _, why in pp3) + "." + once,
@@ -391,7 +407,7 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
             "ACMG 2015 also asks that missense variants are a common disease mechanism in this gene; not checked.",
             _source(results, "gene_context", name="gnomAD v4.1 gene constraint", match="gnomad"))
 
-    # Functional: one PS3 or BS3, the strongest of MaveDB (calibrated) and the papers
+    # Functional: one PS3 or BS3, the strongest of the calibrated MaveDB assays
     functional: List[tuple] = []  # (code, strength, rationale, source, ref, departure, sources)
     for s in _data(results, "mavedb_functional").get("score_sets") or []:
         fc = s.get("classification") or {}
@@ -402,15 +418,6 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
                                    "(calibrated assay).", "MaveDB", "ACMG 2015 PS3/BS3; Brnich 2019", None,
                                    _source(results, "mavedb_functional", name=f"MaveDB {s.get('urn')}",
                                            url=f"https://mavedb.org/score-sets/{s['urn']}" if s.get("urn") else None)))
-    papers = [p for p in (literature or []) if p.get("stance") != "not_about_variant" and p.get("retrieved", True)]
-    for code, effect in (("PS3", "damaging"), ("BS3", "normal")):
-        found = [p for p in papers if p.get("functional") == effect]
-        if found:
-            functional.append((code, RULES["PS3_papers_strength"],
-                               f"{len(found)} paper(s) report a {effect} effect in a functional study ({_pmids(found)}). "
-                               "Supporting until the assay's validation is checked; a well-validated assay can raise it "
-                               "to moderate or strong.", "PubMed", "ACMG 2015 PS3/BS3; Brnich 2019", None,
-                               _paper_sources(found, results)))
     if functional:
         if {f[0] for f in functional} == {"PS3", "BS3"}:
             notes.append("Functional evidence conflicts (PS3 and BS3 sources); the stronger one is used. Review it.")
@@ -418,44 +425,25 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         add(code, strength, rationale + (" Counted once for all functional evidence." if len(functional) > 1 else ""),
             source, ref, departure, srcs)
 
-    # Patients and families from the papers
-    confirmed = [p for p in papers if p.get("de_novo") == "confirmed"]
-    assumed = [p for p in papers if p.get("de_novo") == "assumed"]
-    # A de novo proband counts for PS2/PM6, not again for PS4 (one per paper reporting a de novo).
-    probands = [p for p in papers if (p.get("probands") or 0) > 0 and p.get("stance") == "pathogenic"]
-    n = max(0, sum(p["probands"] for p in probands) - len(confirmed) - len(assumed))
-    strength = _band(n, RULES["PS4_probands"], True) if n else None
-    if n and pm2_met and not strength:
-        notes.append(f"{n} affected carrier reported; PS4 needs multiple unrelated patients (ACMG 2015 note 2).")
-    elif n and pm2_met:
-        add("PS4", strength, f"{n} unrelated affected carrier(s) reported ({_pmids(probands)}), and rare in gnomAD.",
-            "PubMed", "ACMG 2015 PS4 note 2", sources=_paper_sources(probands, results))
-    elif n:
-        notes.append(f"{n} affected carrier(s) reported, but PS4 needs the variant to be rare in gnomAD (PM2).")
-    if clingen and (confirmed or assumed):
-        # SVI de novo: 1 point per confirmed and 0.5 per assumed de novo proband (phenotype consistent with
-        # the gene; a highly specific phenotype doubles it, not assessed here). 0.5 supporting, 1 moderate,
-        # 2 strong, 4 very strong.
-        score = len(confirmed) + 0.5 * len(assumed)
-        strength = _band(score, [(4, "very_strong"), (2, "strong"), (1, "moderate"), (0.5, "supporting")], True)
-        add("PS2" if confirmed else "PM6", strength,
-            f"De novo: {len(confirmed)} confirmed, {len(assumed)} assumed ({_pmids(confirmed + assumed)}); "
-            f"{score:g} point(s).", "PubMed", "ACMG 2015 PS2/PM6; SVI de novo", sources=_paper_sources(confirmed + assumed, results))
-    elif confirmed:
-        add("PS2", "strong", f"De novo with confirmed parentage ({_pmids(confirmed)}).", "PubMed", "ACMG 2015 PS2",
-            sources=_paper_sources(confirmed, results))
-    elif assumed:
-        add("PM6", "moderate", f"De novo, parentage not confirmed ({_pmids(assumed)}).", "PubMed", "ACMG 2015 PM6",
-            sources=_paper_sources(assumed, results))
-    seg = [p for p in papers if (p.get("meioses") or 0) > 0]
-    meioses = sum(p["meioses"] for p in seg)
-    strength = _band(meioses, RULES["PP1_meioses"], True) if meioses else None
-    if strength:
-        add("PP1", strength, f"Segregates with disease over {meioses} informative meioses ({_pmids(seg)}).", "PubMed",
-            "ACMG 2015 PP1; Jarvik 2016", sources=_paper_sources(seg, results))
-    if papers:
-        notes.append("Literature counts come from the model reading the abstracts; check the papers before relying on them.")
+    return finish(results, framework, met, notes,
+                  explain={"Computational (counted once)": computational_why} if computational_why else None)
 
+
+def _category_note(notes: List[str], codes: List[str]) -> Optional[str]:
+    """The note that says why one of `codes` was held back (e.g. "PP3 not added on top of PVS1 ..."), if any."""
+    for n in notes:
+        m = re.match(r"([A-Z]{2,3}\d(?:/[A-Z]{2,3}\d)*) not (?:added|applied)", n)
+        if m and set(m.group(1).split("/")) & set(codes):
+            return n.rstrip(".")
+    return None
+
+
+def finish(results: List[SkillResult], framework: str, met: List[Dict[str, Any]], notes: List[str],
+           categories_spec: Optional[List] = None, not_evaluated: str = NOT_EVALUATED,
+           explain: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """The assessment from the criteria met: the class under `framework`, ClinVar's and LOVD's calls beside it.
+    `explain`: per category name, how its criterion was chosen, shown beside the criterion."""
+    clinvar = _evidence(results, "clinvar")
     # ClinVar's own classification of this variant is shown next to ours, not counted: ClinGen SVI retired
     # PP5/BP6 (Biesecker 2018) because the submitters' evidence should be counted itself, not their verdict.
     # The one exception: a ClinGen expert panel (3 stars) or practice guideline (4 stars) has already
@@ -486,9 +474,10 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
                             "likely had evidence the rules cannot see (case data, functional studies, segregation): "
                             "review their submissions before reporting.")
     categories = []
-    for name, sources, codes in CATEGORIES:
-        categories.append({"name": name, "sources": sources, "codes": codes,
-                           "criteria": [c["code"] for c in met if c["code"] in codes]})
+    for name, sources, codes in categories_spec or CATEGORIES:
+        criteria = [c["code"] for c in met if c["code"] in codes]
+        categories.append({"name": name, "sources": sources, "codes": codes, "criteria": criteria,
+                           "note": (explain or {}).get(name) if criteria else _category_note(notes, codes) or CATEGORY_HINTS.get(name)})
     return {
         "criteria": met,
         "classification": classification,
@@ -500,7 +489,7 @@ def apply_rules(ctx: CaseContext, results: List[SkillResult], literature: Option
         "clinvar": clinvar_call,
         "lovd": lovd_calls(results),
         "categories": categories,
-        "rationale": "Not evaluated (need case data or manual curation): " + NOT_EVALUATED + ".",
+        "rationale": "Not evaluated (need case data or manual curation): " + not_evaluated + ".",
         "notes": notes,
         "source": "rules",
     }

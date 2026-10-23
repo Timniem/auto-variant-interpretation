@@ -1,11 +1,11 @@
 // A curator's comment and clinical evidence on a stored variant (backend variant_db.py, services/manual_evidence.py),
-// and when its annotations were last refreshed. The notepad-and-pencil button opens the editor.
+// a class set by hand, and when its annotations were last refreshed. The notepad-and-pencil button opens the editor.
 import { useEffect, useState } from 'react'
-import { NotebookPen, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { NotebookPen, Plus, RefreshCw, Trash2, UserPen } from 'lucide-react'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from './ui/dialog'
 import { Dots } from './Dots'
-import { api, type CuratorEvidence, type EvidenceKind, type StoredInfo, type VariantResult } from './api'
+import { api, type CuratorEvidence, type ManualClass, type EvidenceKind, type StoredInfo, type VariantResult } from './api'
 import { DATE_LOCALE } from './utils'
 
 const field = 'w-full rounded-xs bg-background border px-2 py-1.5 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring'
@@ -23,6 +23,8 @@ const CODE_HINT: Record<string, string> = {
   BS4: 'does not segregate', BP2: 'in cis or trans with a pathogenic variant', BP5: 'other cause found',
 }
 const CNV_HINT = 'Section 4 (case evidence, e.g. 4A to 4O) or 5 (inheritance, e.g. 5A to 5H), with its points'
+
+export const CLASSES = ['Pathogenic', 'Likely pathogenic', 'Uncertain significance', 'Likely benign', 'Benign']
 
 const defaultStrength = (code: string) => DEFAULT_STRENGTH[code.replace(/\d+$/, '')] ?? 'supporting'
 
@@ -74,9 +76,11 @@ export function StoredPanel({ r, onRerun, onCurated }: {
               <RefreshCw className="h-3.5 w-3.5" /> Rerun
             </Button>
           )}
-          {onCurated && <CurationButton variantId={r.variant.variant_id} info={db} kind={db.evidence_kind ?? 'acmg'} onSaved={onCurated} />}
+          {onCurated && <CurationButton variantId={r.variant.variant_id} info={db} kind={db.evidence_kind ?? 'acmg'} onSaved={onCurated}
+            computed={r.acmg?.override?.computed ?? r.acmg?.classification} />}
         </span>
       </div>
+      {db.override && <ManualClassNote override={db.override} computed={r.acmg?.override?.computed} />}
       {db.comment && (
         <div>
           <p className="whitespace-pre-wrap break-words">{db.comment}</p>
@@ -87,7 +91,7 @@ export function StoredPanel({ r, onRerun, onCurated }: {
         <ul className="space-y-1">
           {db.evidence.map((e, i) => (
             <li key={e.id ?? i} className="flex gap-2 text-xs">
-              <span className="shrink-0 rounded-xs border border-sky-600/40 bg-sky-100 px-1.5 py-0.5 font-mono text-sky-900 dark:bg-sky-950 dark:text-sky-200"
+              <span className="shrink-0 rounded-xs border border-orange-700/40 bg-orange-100 px-1.5 py-0.5 font-mono text-orange-900 dark:bg-orange-950 dark:text-orange-200"
                 title="Clinical evidence added by a curator; counted in the class">
                 {evidenceLabel(e)}
               </span>
@@ -103,17 +107,38 @@ export function StoredPanel({ r, onRerun, onCurated }: {
   )
 }
 
+// The curator's class, its reason and the class the rules and evidence give.
+export function ManualClassNote({ override, computed }: { override: ManualClass; computed?: string | null }) {
+  return (
+    <div className="flex gap-2 text-xs">
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-xs border border-orange-700/40 bg-orange-100 px-1.5 py-0.5 font-medium text-orange-900 dark:bg-orange-950 dark:text-orange-200"
+        title="A class a curator set by hand. It is kept when the variant is rerun.">
+        <UserPen className="h-3 w-3" /> Manual class
+      </span>
+      <span className="min-w-0 pt-0.5">
+        <span className="font-medium">{override.classification}</span>
+        {computed && computed !== override.classification && <span className="text-muted-foreground"> (computed: {computed})</span>}
+        {' · '}{override.reason}
+        {override.updated_at && <span className="text-muted-foreground"> · {fmtDate(override.updated_at)}</span>}
+      </span>
+    </div>
+  )
+}
+
 type Draft = CuratorEvidence & { key: number }
 let nextKey = 1
 
 // The notepad-and-pencil button and its editor.
-export function CurationButton({ variantId, info, kind, onSaved, title, compact }: {
-  variantId: string; info: Pick<StoredInfo, 'comment' | 'evidence'>; kind: EvidenceKind
+export function CurationButton({ variantId, info, kind, onSaved, title, compact, computed }: {
+  variantId: string; info: Pick<StoredInfo, 'comment' | 'evidence' | 'override'>; kind: EvidenceKind
   onSaved: (r: VariantResult) => void; title?: string; compact?: boolean
+  computed?: string | null  // the class the rules and evidence give, shown beside the manual class
 }) {
   const [open, setOpen] = useState(false)
   const [comment, setComment] = useState('')
   const [items, setItems] = useState<Draft[]>([])
+  const [manual, setManual] = useState('')
+  const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
@@ -121,6 +146,8 @@ export function CurationButton({ variantId, info, kind, onSaved, title, compact 
     if (!open) return
     setComment(info.comment ?? '')
     setItems(info.evidence.map((e) => ({ ...e, key: nextKey++ })))
+    setManual(info.override?.classification ?? '')
+    setReason(info.override?.reason ?? '')
     setError('')
   }, [open])  // loaded once per opening, so a refreshing list does not wipe the edits
 
@@ -130,11 +157,16 @@ export function CurationButton({ variantId, info, kind, onSaved, title, compact 
     : { key: nextKey++, code: 'PS4', strength: 'strong', note: '', reference: '' }])
 
   const save = async () => {
+    if (manual && !reason.trim()) {
+      setError('Give a reason for the manual class.')
+      return
+    }
     setSaving(true)
     setError('')
     try {
       const evidence = kind === 'none' ? undefined : items.map(({ key: _key, ...e }) => e)
-      const out = await api.saveCuration(variantId, { comment, evidence })
+      const override = manual ? { classification: manual, reason: reason.trim() } : null
+      const out = await api.saveCuration(variantId, { comment, evidence, override })
       onSaved(out.result)
       setOpen(false)
     } catch (e) {
@@ -144,16 +176,16 @@ export function CurationButton({ variantId, info, kind, onSaved, title, compact 
     }
   }
 
-  const has = !!info.comment || info.evidence.length > 0
+  const has = !!info.comment || info.evidence.length > 0 || !!info.override
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <Button variant="ghost" size="sm" className={compact ? 'h-7 w-7 p-0' : 'h-7 gap-1 px-2'} onClick={() => setOpen(true)}
-        aria-label="Edit comment and clinical evidence" title={title ?? 'Edit the comment and clinical evidence'}>
-        <NotebookPen className={`h-3.5 w-3.5 ${has ? 'text-sky-600 dark:text-sky-400' : ''}`} />{!compact && ' Notes'}
+        aria-label="Edit comment, clinical evidence and class" title={title ?? 'Edit the comment, clinical evidence and class'}>
+        <NotebookPen className={`h-3.5 w-3.5 ${has ? 'text-orange-700 dark:text-orange-400' : ''}`} />{!compact && ' Notes'}
       </Button>
       <DialogContent>
         <div className="border-b px-5 py-4 pr-12">
-          <DialogTitle>Comment and clinical evidence</DialogTitle>
+          <DialogTitle>Comment, clinical evidence and class</DialogTitle>
           <DialogDescription className="font-mono text-xs">{variantId}</DialogDescription>
         </div>
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4 text-sm">
@@ -230,6 +262,31 @@ export function CurationButton({ variantId, info, kind, onSaved, title, compact 
               <Button variant="outline" size="sm" className="h-7 gap-1" onClick={add}><Plus className="h-3.5 w-3.5" /> Add evidence</Button>
             </section>
           )}
+          <section className="space-y-2">
+            <div>
+              <h3 className="font-medium">Manual class</h3>
+              <p className="text-xs text-muted-foreground">
+                Sets the class by hand, in place of the one the rules and evidence give
+                {computed ? <> (now <span className="font-medium text-foreground">{computed}</span>)</> : ''}.
+                It is shown as a manual class, kept when the variant is rerun, and needs a reason.
+              </p>
+            </div>
+            <div>
+              <label className={label} htmlFor="manual-class">Class</label>
+              <select id="manual-class" className={field} value={manual} onChange={(e) => setManual(e.target.value)}>
+                <option value="">No manual class (use the computed class)</option>
+                {CLASSES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </div>
+            {manual && (
+              <div>
+                <label className={label} htmlFor="manual-reason">Reason (required)</label>
+                <textarea id="manual-reason" rows={2} className={`${field} resize-y`} value={reason} required
+                  placeholder="e.g. Discussed at the MDT; functional data from a collaborating lab"
+                  onChange={(e) => setReason(e.target.value)} />
+              </div>
+            )}
+          </section>
         </div>
         <div className="flex items-center gap-2 border-t px-5 py-3">
           <Button variant="outline" size="sm" onClick={save} disabled={saving}>{saving ? <>Saving<Dots /></> : 'Save'}</Button>

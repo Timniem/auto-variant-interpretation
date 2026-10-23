@@ -167,7 +167,8 @@ class EnsemblReference:
 
     def _ucsc(self, chrom: str, start: int, end: int) -> str:
         c = chrom.removeprefix("chr")
-        params = {"genome": self.UCSC_GENOMES[self.build], "chrom": "chrM" if c in ("M", "MT") else f"chr{c}",
+        # hg19's chrM is the Yoruba sequence (NC_001807); hg38's is rCRS, the MT of both GRCh37 and GRCh38.
+        params = {"genome": "hg38" if c in ("M", "MT") else self.UCSC_GENOMES[self.build], "chrom": "chrM" if c in ("M", "MT") else f"chr{c}",
                   "start": start - 1, "end": end}
         url = f"{self.UCSC}?{urllib.parse.urlencode(params)}"
         try:

@@ -1,12 +1,14 @@
 // Variants tab: every variant in the variant database (backend variant_db.py), with filters, the curator's notes,
 // reruns and the term after which annotations count as out of date.
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Trash2, UserPen } from 'lucide-react'
 import { Button } from './ui/button'
 import { Dots } from './Dots'
 import { InfoTip } from './Explain'
 import { ageText, CurationButton, fmtDate, StaleMark } from './Curation'
-import { api, type RuleSet, type StoredVariant } from './api'
+import { ExportDialog } from './ExportDialog'
+import { ModelScoreCell, useModelScores } from './ModelScore'
+import { api, type RuleSet, type StoredVariant, type VariantResult } from './api'
 import { shortSeq } from './utils'
 
 const field = 'rounded-xs bg-background border px-2 py-1.5 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring'
@@ -22,17 +24,18 @@ const CLASSES = ['Pathogenic', 'Likely pathogenic', 'Uncertain significance', 'L
 const SHORT: Record<string, string> = { Pathogenic: 'P', 'Likely pathogenic': 'LP', 'Uncertain significance': 'VUS', 'Likely benign': 'LB', Benign: 'B' }
 const TYPES = ['SNV', 'Indel', 'MNV', 'CNV', 'SV', 'Repeat'] as const
 
-type Quick = 'stale' | 'evidence' | 'comment' | 'changed' | 'failed' | 'clinvar'
+type Quick = 'stale' | 'evidence' | 'manual' | 'comment' | 'changed' | 'failed' | 'clinvar'
 const QUICK: [Quick, string, string][] = [
   ['stale', 'Out of date', 'Annotated longer ago than the term set above'],
   ['evidence', 'Clinical evidence', 'A curator added clinical evidence'],
+  ['manual', 'Manual class', 'A curator set the class by hand'],
   ['comment', 'Comment', 'Has a comment'],
-  ['changed', 'Class changed', 'The clinical evidence moved the class away from the rules\' own'],
+  ['changed', 'Class changed', 'The clinical evidence a curator added moved the class away from the one the automatically retrieved evidence gives'],
   ['failed', 'Tools failed', 'One or more scoring tools failed; rerun to complete the evidence'],
   ['clinvar', 'ClinVar differs', 'ClinVar classifies the variant in another direction'],
 ]
 
-type SortKey = 'updated' | 'gene' | 'class'
+type SortKey = 'updated' | 'gene' | 'position' | 'class' | 'model'
 
 const PAGE_SIZES = [25, 50, 100]
 const PAGE_SIZE_KEY = 'variants-page-size'
@@ -43,6 +46,16 @@ function storedPageSize(): number {
   } catch { /* storage unavailable */ }
   return 50
 }
+
+// Where a variant sits on GRCh38, from its variant_id (chrom-pos-…): chromosomes in genome order (1–22, X, Y, MT).
+const CHROM_RANK: Record<string, number> = { X: 23, Y: 24, M: 25, MT: 25 }
+function locus(v: StoredVariant): { chrom: string; pos: number; rank: number } {
+  const [c = '', p = ''] = v.variant_id.split('-')
+  const chrom = c.replace(/^chr/i, '').toUpperCase()
+  const n = Number(chrom)
+  return { chrom, pos: Number(p) || 0, rank: Number.isInteger(n) && n > 0 ? n : CHROM_RANK[chrom] ?? 26 }
+}
+const ASCENDING: SortKey[] = ['gene', 'position']  // the first click on these sorts A–Z, 1–22; on the others, newest or most pathogenic first
 
 const classOf = (v: StoredVariant, ruleSet: RuleSet) => v.classifications?.[ruleSet] ?? v.classification ?? null
 const change = (v: StoredVariant) => (v.hgvsp || v.hgvsc)?.split(':').pop() ?? ''
@@ -72,7 +85,8 @@ function quickMatch(v: StoredVariant, q: Quick): boolean {
     case 'stale': return v.stale
     case 'evidence': return v.evidence.length > 0
     case 'comment': return !!v.comment
-    case 'changed': return !!v.auto_classification && v.auto_classification !== v.classification
+    case 'manual': return !!v.override
+    case 'changed': return !!v.auto_classification && v.auto_classification !== (v.computed_classification ?? v.classification)
     case 'failed': return v.failed_tools > 0
     case 'clinvar': return v.clinvar?.agreement === 'differs'
   }
@@ -89,8 +103,9 @@ function pageList(current: number, pages: number): (number | null)[] {
   return out
 }
 
-export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
+export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun, onCurated }: {
   ruleSet: RuleSet; refreshKey: number; onOpen: (variantId: string) => void; onRerun: (variantIds: string[]) => void
+  onCurated?: (r: VariantResult) => void  // a curation saved here, so an open variant card shows it too
 }) {
   const [rows, setRows] = useState<StoredVariant[] | null>(null)
   const [error, setError] = useState('')
@@ -139,6 +154,8 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
   }
 
   const all = rows ?? []
+  // The metaclassifier model in use (picked in the Metaclassifier view) scores every row.
+  const scores = useModelScores(null, `${refreshKey}-${all.length}`)
   const genes = useMemo(() => [...new Set(all.flatMap((v) => [v.gene, ...(v.genes ?? [])]).filter((g): g is string => !!g))].sort(), [all])
   const typeCounts = useMemo(() => Object.fromEntries(TYPES.map((t) => [t, all.filter((v) => v.variant_type === t).length])), [all])
   const quickCounts = useMemo(() => Object.fromEntries(QUICK.map(([q]) => [q, all.filter((v) => quickMatch(v, q)).length])), [all])
@@ -161,10 +178,24 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
     const cmp: Record<SortKey, (a: StoredVariant, b: StoredVariant) => number> = {
       updated: (a, b) => a.updated_at - b.updated_at,
       gene: (a, b) => (a.gene ?? '~').localeCompare(b.gene ?? '~') || a.build_variant_id.localeCompare(b.build_variant_id),
+      position: (a, b) => {
+        const x = locus(a), y = locus(b)
+        return x.rank - y.rank || x.chrom.localeCompare(y.chrom) || x.pos - y.pos || a.variant_id.localeCompare(b.variant_id)
+      },
       class: (a, b) => rank(b) - rank(a),
+      model: (a, b) => (prob(a) ?? 0) - (prob(b) ?? 0),
     }
-    return out.sort((a, b) => (sort.desc ? -1 : 1) * cmp[sort.key](a, b))
-  }, [all, search, type, gene, cls, quick, sort, ruleSet])
+    // The metaclassifier's P(pathogenic); variants it does not score (no model, another type) go last either way.
+    const prob = (v: StoredVariant) => scores?.scores.get(v.variant_id)?.probability
+    const key: SortKey = sort.key === 'model' && !scores ? 'updated' : sort.key
+    return out.sort((a, b) => {
+      if (key === 'model') {
+        const x = prob(a), y = prob(b)
+        if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1
+      }
+      return (sort.desc ? -1 : 1) * cmp[key](a, b)
+    })
+  }, [all, search, type, gene, cls, quick, sort, ruleSet, scores])
 
   const toggleQuick = (q: Quick) => setQuick((s) => { const n = new Set(s); if (n.has(q)) n.delete(q); else n.add(q); return n })
   const toggleRow = (id: string) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })
@@ -184,6 +215,13 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
   const filtered = !!(search || type || gene || cls || quick.size)
   const clear = () => { setSearch(''); setType(''); setGene(''); setCls(''); setQuick(new Set()) }
 
+  // The variants that pass the filters (the selected ones among them, when any are selected), in the table's order.
+  const toExport = useMemo(() => {
+    const picked = shown.filter((v) => selected.has(v.variant_id))
+    return (picked.length ? picked : shown).map((v) => v.variant_id)
+  }, [shown, selected])
+  const exportPicked = shown.some((v) => selected.has(v.variant_id))
+
   const remove = async (v: StoredVariant) => {
     if (!window.confirm(`Remove ${v.gene ? `${v.gene} ${change(v)}` : v.build_variant_id} from the variant database, with its comment and clinical evidence? The next time it is asked about, it is annotated again.`)) return
     try {
@@ -198,7 +236,7 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
   const sortHead = (key: SortKey, label: string, className = '') => (
     <th className={`px-2 py-2 font-normal ${className}`}>
       <button type="button" className="inline-flex items-center gap-0.5 hover:text-foreground"
-        onClick={() => setSort((s) => ({ key, desc: s.key === key ? !s.desc : key !== 'gene' }))}>
+        onClick={() => setSort((s) => ({ key, desc: s.key === key ? !s.desc : !ASCENDING.includes(key) }))}>
         {label}
         {sort.key === key && (sort.desc ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
       </button>
@@ -261,7 +299,10 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
           <h3 className="text-sm font-medium">
             {rows === null ? <>Loading<Dots /></> : filtered ? `${shown.length} of ${all.length} variants` : `${all.length} variant${all.length === 1 ? '' : 's'}`}
           </h3>
-          <span className="flex flex-wrap gap-1.5">
+          <span className="flex flex-wrap items-center gap-1.5">
+            {shown.length > 0 && (
+              <ExportDialog variantIds={toExport} ruleSet={ruleSet} scope={exportPicked ? 'selected' : filtered ? 'filtered' : 'all'} />
+            )}
             {chosen.length > 0 && (
               <Button variant="outline" size="sm" className="h-7 gap-1 px-2" onClick={() => onRerun(chosen)}
                 title="Annotate the selected variants again, as one new job">
@@ -288,9 +329,22 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
                     <input type="checkbox" aria-label="Select all on this page" checked={allShownSelected} onChange={selectShown} className="align-middle" />
                   </th>
                   {sortHead('gene', 'Variant')}
+                  {sortHead('position', 'Position')}
                   <th className="px-2 py-2 font-normal">Type</th>
                   {sortHead('class', 'Class')}
                   <th className="px-2 py-2 font-normal">ClinVar</th>
+                  {scores && (
+                    <th className="px-2 py-2 font-normal">
+                      <span className="inline-flex items-center gap-1" title={scores.model.name}>
+                        <button type="button" className="inline-flex items-center gap-0.5 hover:text-foreground" title="Sort on P(pathogenic): most pathogenic first, again for most benign first"
+                          onClick={() => setSort((s) => ({ key: 'model', desc: s.key === 'model' ? !s.desc : true }))}>
+                          Model
+                          {sort.key === 'model' && (sort.desc ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                        </button>
+                        <InfoTip label="About the model column"
+                        text={`P(pathogenic) from the metaclassifier “${scores.model.name}”, picked in Variants › Metaclassifier. “trained on”: the model learnt from this variant, so its score is in-sample, not an independent prediction.`} /></span>
+                    </th>
+                  )}
                   {sortHead('updated', 'Annotated')}
                   <th className="px-2 py-2 font-normal">Notes</th>
                   <th className="px-4 py-2 font-normal"><span className="sr-only">Actions</span></th>
@@ -314,16 +368,29 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
                         </button>
                         <span className="block truncate pr-1 font-mono text-xs text-muted-foreground" title={v.build_variant_id}>{shortSeq(v.build_variant_id)}</span>
                       </td>
+                      <td className="whitespace-nowrap px-2 py-2 font-mono text-xs tabular-nums" title="GRCh38">
+                        {(({ chrom, pos }) => `chr${chrom}:${pos.toLocaleString('en-US')}`)(locus(v))}
+                      </td>
                       <td className="whitespace-nowrap px-2 py-2 text-xs">
                         {v.variant_type === 'Repeat' ? 'Repeat' : v.variant_type}{v.sv_type && v.variant_type !== 'Repeat' ? ` ${v.sv_type}` : ''}
                       </td>
                       <td className="px-2 py-2">
                         {c ? (
                           <span className={`whitespace-nowrap rounded-xs px-2 py-0.5 text-xs font-medium ${CLASS_STYLE[c] ?? 'border'}`}
-                            title={v.auto_classification && v.auto_classification !== v.classification ? `Rules alone: ${v.auto_classification}` : undefined}>
+                            title={[v.override ? `Manual class: ${v.override.reason}` : '',
+                              v.override && v.computed_classification ? `Computed: ${v.computed_classification}` : '',
+                              v.auto_classification && v.auto_classification !== (v.computed_classification ?? v.classification) ? `Automatically retrieved evidence alone: ${v.auto_classification}` : '',
+                            ].filter(Boolean).join('\n') || undefined}>
                             {SHORT[c] ?? c}{v.evidence.length > 0 && v.evidence_kind !== 'none' ? ' ✎' : ''}
                           </span>
                         ) : <span className="text-xs text-muted-foreground">–</span>}
+                        {v.override && (
+                          <span className="ml-1 inline-flex items-center gap-0.5 whitespace-nowrap align-middle text-xs text-orange-800 dark:text-orange-400"
+                            title={`Manual class set by a curator: ${v.override.reason}\nComputed: ${v.computed_classification ?? '–'}`}>
+                            <UserPen className="h-3 w-3" aria-label="Manual class" />
+                            {v.computed_classification && v.computed_classification !== v.classification && <span className="text-muted-foreground">({SHORT[v.computed_classification] ?? v.computed_classification})</span>}
+                          </span>
+                        )}
                         {v.failed_tools > 0 && (
                           <span className="ml-1 whitespace-nowrap text-xs text-amber-700 dark:text-amber-400" title="Scoring tools failed; rerun to complete the evidence">
                             ⚠ {v.failed_tools}
@@ -337,6 +404,7 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
                             </span>
                           : '–'}
                       </td>
+                      {scores && <td className="px-2 py-2"><ModelScoreCell scores={scores} variantId={v.variant_id} variantType={v.variant_type} /></td>}
                       <td className="whitespace-nowrap px-2 py-2 text-xs">
                         <span className="inline-flex items-center gap-1.5" title={ageText(v.updated_at)}>
                           {fmtDate(v.updated_at)} <StaleMark info={v} />
@@ -347,7 +415,7 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
                           <span className="mb-0.5 flex flex-wrap gap-1">
                             {v.evidence.map((e, i) => (
                               <span key={e.id ?? i} title={[e.note, e.reference].filter(Boolean).join(' · ')}
-                                className="rounded-xs border border-sky-600/40 bg-sky-100 px-1 font-mono text-[11px] text-sky-900 dark:bg-sky-950 dark:text-sky-200">
+                                className="rounded-xs border border-orange-700/40 bg-orange-100 px-1 font-mono text-[11px] text-orange-900 dark:bg-orange-950 dark:text-orange-200">
                                 {e.code}
                               </span>
                             ))}
@@ -356,7 +424,8 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
                         {v.comment && <span className="line-clamp-2 text-muted-foreground" title={v.comment}>{v.comment}</span>}
                       </td>
                       <td className="whitespace-nowrap px-4 py-1.5 text-right">
-                        <CurationButton compact variantId={v.variant_id} info={v} kind={v.evidence_kind} onSaved={() => load()} />
+                        <CurationButton compact variantId={v.variant_id} info={v} kind={v.evidence_kind} onSaved={(r) => { load(); onCurated?.(r) }}
+                          computed={v.computed_classification} />
                         <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Rerun" title="Annotate again"
                           onClick={() => onRerun([v.variant_id])}>
                           <RefreshCw className="h-3.5 w-3.5" />
@@ -374,7 +443,7 @@ export function VariantsView({ ruleSet, refreshKey, onOpen, onRerun }: {
                   )
                 })}
                 {all.length > 0 && !shown.length && (
-                  <tr><td colSpan={8} className="px-4 py-6 text-center text-sm text-muted-foreground">No variant matches these filters.</td></tr>
+                  <tr><td colSpan={scores ? 10 : 9} className="px-4 py-6 text-center text-sm text-muted-foreground">No variant matches these filters.</td></tr>
                 )}
               </tbody>
             </table>

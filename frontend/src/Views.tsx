@@ -332,68 +332,74 @@ const AA_CLASS: Record<string, string> = {
 
 // A window of a protein alignment: human on top, other species below; residues that differ from human in bold.
 function AlignmentView({ data }: { data: Alignment }) {
-  // Show as many columns as fit the card, centred on the variant.
-  const box = useRef<HTMLDivElement>(null)
-  const [width, setWidth] = useState(640)
+  // Show as many columns as fit the card, centred on the variant; when the window is
+  // shorter than the card, the columns widen so the alignment still spans the full width.
+  const seqCell = useRef<HTMLTableCellElement>(null)
+  const [width, setWidth] = useState(490)
   useEffect(() => {
-    if (!box.current) return
+    if (!seqCell.current) return
     const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width))
-    ro.observe(box.current)
+    ro.observe(seqCell.current)
     return () => ro.disconnect()
   }, [])
   const [human, ...others] = data.rows
   const total = human.seq.length
   const markAt = data.mark - data.start
   const CELL = 13.2 // 1.1em at 12px
-  const fit = Math.max(11, Math.floor((width - 150) / CELL))
+  const fit = Math.max(11, Math.floor(width / CELL))
   const from = Math.max(0, Math.min(markAt - Math.floor(fit / 2), total - fit))
   const to = Math.min(total, from + fit)
   const col = markAt - from
   const slice = (seq: string) => seq.slice(from, to)
   const ref = slice(human.seq)
+  const grid = { gridTemplateColumns: `repeat(${to - from}, minmax(1.1em, 1fr))` }
   const cell = (aa: string, i: number, reference: boolean) => {
     const same = !reference && aa === ref[i]
     const atMark = i === col
     const isMutant = !reference && atMark && aa === data.mutant
     return (
       <span key={i}
-        className={`inline-block w-[1.1em] text-center ${atMark ? 'bg-zinc-200 dark:bg-zinc-700' : ''} ${
+        className={`text-center ${atMark ? 'bg-zinc-200 dark:bg-zinc-700' : ''} ${
           isMutant ? 'font-bold underline' : `${AA_CLASS[aa] ?? 'text-muted-foreground'} ${reference || same ? '' : 'font-bold'}`}`}>
         {aa}
       </span>
     )
   }
   return (
-    <div ref={box} className="overflow-x-auto">
-      <table className="font-mono text-xs leading-5">
+    <div className="overflow-x-auto">
+      <table className="w-full font-mono text-xs leading-5">
         <tbody>
           <tr className="text-muted-foreground">
-            <td className="pr-3" />
-            <td className="pr-3" />
-            <td className="whitespace-nowrap">
-              {[...ref].map((_, i) => {
-                const n = data.start + from + i
-                return (
-                  <span key={i} className={`inline-block w-[1.1em] text-center ${i === col ? 'font-bold bg-zinc-200 dark:bg-zinc-700' : ''}`}>
-                    {i === col ? '▼' : n % 10 === 0 ? '|' : n % 5 === 0 ? '·' : ''}
-                  </span>
-                )
-              })}
+            <td className="w-px pr-3" />
+            <td className="w-px pr-3" />
+            <td ref={seqCell}>
+              <div className="grid" style={grid}>
+                {[...ref].map((_, i) => {
+                  const n = data.start + from + i
+                  return (
+                    <span key={i} className={`text-center ${i === col ? 'font-bold bg-zinc-200 dark:bg-zinc-700' : ''}`}>
+                      {i === col ? '▼' : n % 10 === 0 ? '|' : n % 5 === 0 ? '·' : ''}
+                    </span>
+                  )
+                })}
+              </div>
             </td>
           </tr>
           {[human, ...others].map((row, r) => (
             <tr key={row.name}>
               <td className="whitespace-nowrap pr-3 font-sans">{row.name}</td>
               <td className="pr-3 text-right text-muted-foreground">{r === 0 ? '' : `${row.identity}%`}</td>
-              <td className="whitespace-nowrap">{[...slice(row.seq)].map((aa, i) => cell(aa, i, r === 0))}</td>
+              <td><div className="grid" style={grid}>{[...slice(row.seq)].map((aa, i) => cell(aa, i, r === 0))}</div></td>
             </tr>
           ))}
           <tr className="text-muted-foreground">
             <td className="pr-3" />
             <td className="pr-3" />
-            <td className="flex justify-between whitespace-nowrap">
-              <span>{data.start + from}</span>
-              <span>{data.start + to - 1}</span>
+            <td>
+              <div className="flex justify-between whitespace-nowrap">
+                <span>{data.start + from}</span>
+                <span>{data.start + to - 1}</span>
+              </div>
             </td>
           </tr>
         </tbody>

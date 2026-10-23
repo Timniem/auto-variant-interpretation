@@ -18,6 +18,8 @@ from services.cnv_rules import classify_cnv
 
 MANUAL_SOURCE = "Manual (curator)"
 NOTE_PREFIX = "Manual evidence:"
+OVERRIDE_PREFIX = "Manual class:"
+CLASSES = ("Pathogenic", "Likely pathogenic", "Uncertain significance", "Likely benign", "Benign")
 ACMG_CODE = re.compile(r"^(PVS1|PS[1-4]|PM[1-6]|PP[1-5]|BA1|BS[1-4]|BP[1-7])$")
 CNV_CODE = re.compile(r"^[1-5][A-Z]?$")
 STRENGTHS = ("supporting", "moderate", "strong", "very_strong", "stand_alone")
@@ -68,9 +70,12 @@ def _criterion(e: Dict[str, Any]) -> Dict[str, Any]:
 def _strip(a: Dict[str, Any]) -> Dict[str, Any]:
     """The assessment as the rules gave it."""
     a = deepcopy(a)
+    override = a.pop("override", None)
+    if override:  # the class the evidence gave, before the curator set one
+        a["classification"], a["classified_by"] = override.get("computed"), override.get("computed_by")
     a["criteria"] = [c for c in a.get("criteria") or [] if not c.get("manual")]
     a.pop("replaced", None)
-    a["notes"] = [n for n in a.get("notes") or [] if not str(n).startswith(NOTE_PREFIX)]
+    a["notes"] = [n for n in a.get("notes") or [] if not str(n).startswith((NOTE_PREFIX, OVERRIDE_PREFIX))]
     a.update(a.pop("auto", None) or {})
     a.pop("manual_count", None)
     for cat in a.get("categories") or []:
@@ -115,10 +120,40 @@ def _assess(a: Dict[str, Any], evidence: List[Dict[str, Any]]) -> Dict[str, Any]
     return a
 
 
-def apply(result: Dict[str, Any], evidence: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
-    """The result with the curator's evidence counted (none: the rules' result)."""
+def check_override(override: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """A manual class, cleaned (None: no override); ValueError without a five-tier class or a reason."""
+    if not override or not override.get("classification"):
+        return None
+    cls = str(override["classification"]).strip()
+    match = next((c for c in CLASSES if c.lower() == cls.lower()), None)
+    if not match:
+        raise ValueError(f"'{cls}' is not a class (Pathogenic, Likely pathogenic, Uncertain significance, Likely benign, Benign)")
+    reason = str(override.get("reason") or "").strip()
+    if not reason:
+        raise ValueError("a manual class needs a reason")
+    return {"classification": match, "reason": reason}
+
+
+def _override(a: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """The curator's class in place of the computed one, which is kept under override.computed."""
+    a["override"] = {**override, "computed": a.get("classification"), "computed_by": a.get("classified_by")}
+    a["classification"], a["classified_by"] = override["classification"], "manual"
+    a["notes"] = [f"{OVERRIDE_PREFIX} set to {override['classification']} by a curator ({override['reason']}); "
+                  f"the evidence gives {a['override']['computed']}."] + list(a.get("notes") or [])
+    return a
+
+
+def apply(result: Dict[str, Any], evidence: Optional[List[Dict[str, Any]]],
+          override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The result with the curator's evidence counted and their class, if they set one (none: the rules' result)."""
     if not result or not result.get("acmg"):
         return result
+    if override:
+        out = apply(result, evidence)
+        out["acmg_by_framework"] = {fw: _override(a, override) for fw, a in out["acmg_by_framework"].items()}
+        fw = out["acmg"].get("framework")
+        out["acmg"] = out["acmg_by_framework"].get(fw) or _override(out["acmg"], override)
+        return out
     usable = [e for e in evidence or [] if (e.get("points") is not None) == (kind(result) == "points")]
     if kind(result) == "none":
         usable = []

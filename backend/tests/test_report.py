@@ -1,7 +1,6 @@
 """Sources on every criterion (release and access time) and the HTML report (services/report.py)."""
 
 import asyncio
-import os
 import time
 import unittest
 from unittest import mock
@@ -34,16 +33,12 @@ class CriterionSourceTests(unittest.TestCase):
             result("clinvar", {"match": "residue", "same_change_plp": [record]}, links=["https://www.ncbi.nlm.nih.gov/clinvar/"],
                    version="ClinVar, updated 2026-10-07"),
         ]
-        papers = [{"pmid": "111", "stance": "pathogenic", "functional": "damaging", "link": "https://pubmed.ncbi.nlm.nih.gov/111/",
-                   "title": "Assay", "accessed": "2026-10-09T10:01:00Z"}]
-        out = {c["code"]: c for c in apply_rules(ctx, results, papers)["criteria"]}
+        out = {c["code"]: c for c in apply_rules(ctx, results)["criteria"]}
         self.assertEqual(out["PM2"]["sources"], [{"name": "gnomAD", "url": "https://gnomad.broadinstitute.org/variant/x",
                                                   "version": "gnomAD v4.1", "accessed": "2026-10-09T10:00:00Z"}])
         self.assertEqual(out["PP3"]["sources"][0]["version"], "Ensembl release 115 (GRCh38)")
         self.assertEqual(out["PS1"]["sources"][0]["url"], "https://www.ncbi.nlm.nih.gov/clinvar/variation/123/")
         self.assertEqual(out["PS1"]["sources"][0]["version"], "ClinVar, updated 2026-10-07")
-        self.assertEqual(out["PS3"]["sources"][0]["url"], "https://pubmed.ncbi.nlm.nih.gov/111/")
-        self.assertEqual(out["PS3"]["sources"][0]["accessed"], "2026-10-09T10:01:00Z")
 
     def test_registry_stamps_access_time_and_release(self):
         ctx = CaseContext(variant=BRCA1)
@@ -89,7 +84,7 @@ class ReportTests(unittest.TestCase):
                                                    "version": "gnomAD v4.1", "accessed": "2026-10-09T10:00:00Z"}]},
             {"code": "PP3", "strength": "moderate", "rationale": "REVEL", "sources": [{"name": "bad", "url": "javascript:alert(1)"}]},
         ]} for fw in ("clingen", "clingen_table5", "acmg2015")},
-        "literature": [{"pmid": "111", "title": "Assay", "link": "https://pubmed.ncbi.nlm.nih.gov/111/", "stance": "pathogenic"}],
+        "literature": [{"pmid": "111", "title": "Assay", "link": "https://pubmed.ncbi.nlm.nih.gov/111/"}],
         "scores": [], "evidence": [],
     }
 
@@ -112,7 +107,7 @@ class ReportTests(unittest.TestCase):
         import main
 
         with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
+                TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "NM_007294.4:c.5000C>T"}).json()["job_id"]
             for _ in range(200):
                 if client.get(f"/jobs/{job_id}").json()["status"] != "running":

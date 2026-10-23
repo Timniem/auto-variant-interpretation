@@ -134,9 +134,14 @@ def is_tr(variant: NormalizedVariant) -> bool:
     return getattr(variant, "kind", None) == "tr"
 
 
+def is_mito(variant: NormalizedVariant) -> bool:
+    """A small variant in the mitochondrial genome (chrM, rCRS)."""
+    return not getattr(variant, "kind", None) and getattr(variant, "chrom", None) == "MT"
+
+
 def structural_chain(variant: NormalizedVariant) -> Optional[str]:
-    """The chain a structural variant is always interpreted with; None for a small variant."""
-    return CHAINS.get(getattr(variant, "kind", None) or "")
+    """The chain a structural or mitochondrial variant is always interpreted with; None for a nuclear small variant."""
+    return CHAINS.get(getattr(variant, "kind", None) or "") or ("mito" if is_mito(variant) else None)
 
 
 # ---------------------------------------------------------------- parsing

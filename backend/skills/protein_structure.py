@@ -26,8 +26,9 @@ import httpx
 import settings
 
 from . import biohub
+from ._isoform import map_position
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
-from .protein_change import NAMES, check_residue, parse_change, protein_sequence
+from .protein_change import NAMES, check_residue, parse_change, protein_sequence, sequence_note
 
 ALPHAFOLD_API = "https://alphafold.ebi.ac.uk/api/prediction/{acc}"
 ESMFOLD_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
@@ -182,7 +183,7 @@ class ProteinStructure(Skill):
     async def run(self, ctx: CaseContext, http: httpx.AsyncClient, **args: Any) -> SkillResult:
         ref, pos, alt = parse_change(ctx.annotations)
         seq = await protein_sequence(ctx, http)
-        check_residue(seq, ref, pos)
+        check_residue(seq, ref, pos, ctx)
         label = f"p.{NAMES[ref]}{pos}{NAMES[alt]}"
         views: List[View] = []
         notes: List[str] = []
@@ -194,18 +195,21 @@ class ProteinStructure(Skill):
         if isinstance(af, str):
             notes.append(af)
         else:
-            pdb, entry = af
-            plddt = plddt_by_residue(pdb).get(pos)
-            data["alphafold"] = {"entry": entry.get("entryId"), "plddt": plddt}
+            pdb, entry, af_pos = af
+            plddt = plddt_by_residue(pdb).get(af_pos)
+            data["alphafold"] = {"entry": entry.get("entryId"), "plddt": plddt, "position": af_pos}
             links.append(f"https://alphafold.ebi.ac.uk/entry/{ctx.annotations['uniprot']}")
             caption = f"AlphaFold DB {entry.get('entryId', '')}, coloured by pLDDT; {label} in light grey."
+            if af_pos != pos:
+                caption += f" The model is of UniProt's canonical isoform, where this is residue {af_pos}."
+                notes.append(f"residue {pos} of this transcript is residue {af_pos} of the AlphaFold model (canonical isoform)")
             if plddt is not None:
-                caption += f" pLDDT at {pos}: {plddt:.0f} ({confidence(plddt)})."
-                notes.append(f"AlphaFold pLDDT at {pos} is {plddt:.0f} ({confidence(plddt)})")
+                caption += f" pLDDT at {af_pos}: {plddt:.0f} ({confidence(plddt)})."
+                notes.append(f"AlphaFold pLDDT at {af_pos} is {plddt:.0f} ({confidence(plddt)})")
                 scores.append(Score(tool="AlphaFold DB", name="pLDDT at residue", value=round(plddt, 1),
                                     display=f"{plddt:.0f} ({confidence(plddt)})",
                                     threshold="> 90 very high, > 70 confident, < 50 likely disordered"))
-            view = structure_view([("AlphaFold", pdb, None)], highlight=pos, color_by="plddt", zoom_around=15,
+            view = structure_view([("AlphaFold", pdb, None)], highlight=af_pos, color_by="plddt", zoom_around=15,
                                   width="100%", height="100%")
             views.append(View(kind="html", title="AlphaFold model",
                               caption=caption + " Zoomed to 15 Å around the residue; scroll to zoom out.",
@@ -251,10 +255,12 @@ class ProteinStructure(Skill):
 
         if not views:
             raise SkillError("; ".join(notes) or "no structure available")
-        return self.ok(self.evidence(f"{label}: " + "; ".join(notes) + ".", data, links, scores, views))
+        data["protein"] = ctx.annotations.get("protein_source")
+        return self.ok(self.evidence(f"{label}: " + "; ".join(notes) + "." + sequence_note(ctx), data, links, scores, views))
 
     async def _alphafold(self, ctx: CaseContext, http: httpx.AsyncClient, ref: str, pos: int) -> Any:
-        """(PDB text, entry) or a note saying why there is none."""
+        """(PDB text, entry, the residue's number in the model) or a note saying why there is none. `pos` is
+        the residue's number in the transcript's protein."""
         acc = ctx.annotations.get("uniprot")
         if not acc:
             return "no UniProt accession for this transcript, so no AlphaFold DB model"
@@ -267,11 +273,23 @@ class ProteinStructure(Skill):
         if not entry or not entry.get("pdbUrl"):
             return f"AlphaFold DB has no model for {acc}"
         af_seq = entry.get("uniprotSequence") or entry.get("sequence") or ""
-        if af_seq and (pos > len(af_seq) or af_seq[pos - 1] != ref):
-            return f"the AlphaFold model of {acc} has a different residue at {pos} (isoform mismatch), so it is not shown"
+        af_pos = pos
+        if af_seq:
+            # The model is of UniProt's canonical isoform: find the residue there when the transcript is another isoform.
+            try:
+                seq = await protein_sequence(ctx, http)
+            except SkillError:
+                seq = None
+            if seq and seq != af_seq:
+                af_pos = await asyncio.to_thread(map_position, seq, af_seq, pos)
+                if af_pos is None:
+                    return (f"residue {pos} of this transcript lies in a stretch the AlphaFold model of {acc} (canonical "
+                            "isoform) does not have, so it is not shown")
+            if af_pos > len(af_seq) or af_seq[af_pos - 1] != ref:
+                return f"the AlphaFold model of {acc} has a different residue at {af_pos} (isoform mismatch), so it is not shown"
         pdb = await http.get(entry["pdbUrl"])
         pdb.raise_for_status()
-        return pdb.text, entry
+        return pdb.text, entry, af_pos
 
     @staticmethod
     def _use_biohub() -> bool:

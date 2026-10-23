@@ -13,7 +13,8 @@ import httpx
 
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
 
-ENSEMBL_SEQUENCE_URL = "https://rest.ensembl.org/sequence/id/{id}"
+ENSEMBL_SEQUENCE_URL = "{server}/sequence/id/{id}"
+ENSEMBL_SERVERS = {"GRCh38": "https://rest.ensembl.org", "GRCh37": "https://grch37.rest.ensembl.org"}
 UNIPROT_FASTA_URL = "https://rest.uniprot.org/uniprotkb/{acc}.fasta"
 WINDOW = 15  # residues either side for the window properties
 PROFILE_WINDOW = 60  # residues either side shown in the hydropathy profile
@@ -69,34 +70,73 @@ def parse_change(annotations: Dict[str, Any]) -> Tuple[str, int, str]:
 
 
 async def protein_sequence(ctx: CaseContext, http: httpx.AsyncClient) -> str:
-    """The transcript's protein sequence (Ensembl, else UniProt); cached on the case."""
+    """The transcript's protein sequence (Ensembl, else UniProt); cached on the case, with where it came from
+    under "protein_source" (see sequence_note)."""
     if ctx.annotations.get("protein_sequence"):
         return ctx.annotations["protein_sequence"]
     seq: Optional[str] = None
+    source: Dict[str, Any] = {}
     protein_id = ctx.annotations.get("protein_id")
     if protein_id:
+        # The Ensembl server of the variant's build: VEP on GRCh37 uses that server's gene set, whose ENSP may differ.
+        server = ENSEMBL_SERVERS.get(getattr(ctx.variant, "build", None), ENSEMBL_SERVERS["GRCh38"])
         try:
-            r = await http.get(ENSEMBL_SEQUENCE_URL.format(id=protein_id.split(".")[0]),
+            r = await http.get(ENSEMBL_SEQUENCE_URL.format(server=server, id=protein_id.split(".")[0]),
                                params={"type": "protein"}, headers={"Accept": "application/json"})
             if r.status_code == 200:
                 seq = r.json().get("seq")
+                source = {"source": "Ensembl", "id": r.json().get("id") or protein_id}
         except httpx.HTTPError:
             pass  # Ensembl's sequence service is down: UniProt below
-    if not seq and ctx.annotations.get("uniprot"):
-        r = await http.get(UNIPROT_FASTA_URL.format(acc=ctx.annotations["uniprot"]))
+    # UniProt's isoform of this transcript (VEP), not the canonical sequence, which may be another isoform.
+    # The canonical entry only when VEP names no isoform or the canonical one ("-1").
+    isoform, acc = ctx.annotations.get("uniprot_isoform"), ctx.annotations.get("uniprot")
+    for candidate in [isoform] + ([acc] if not isoform or isoform.endswith("-1") else []):
+        if seq or not candidate:
+            continue
+        r = await http.get(UNIPROT_FASTA_URL.format(acc=candidate))
         if r.status_code == 200:
             seq = "".join(line.strip() for line in r.text.splitlines() if not line.startswith(">"))
+            # Without an isoform from VEP, nothing ties UniProt's canonical sequence to this transcript.
+            source = {"source": "UniProt", "id": candidate, "unconfirmed": candidate == acc and not isoform}
     if not seq:
         raise SkillError("could not fetch the protein sequence (no Ensembl protein ID or UniProt accession)")
     seq = seq.rstrip("*")
     ctx.annotations["protein_sequence"] = seq
+    ctx.annotations["protein_source"] = {**source, "length": len(seq)}
     return seq
 
 
-def check_residue(seq: str, ref: str, pos: int) -> None:
+def sequence_note(ctx: CaseContext) -> str:
+    """Which protein a sequence-based tool used, for its summary: empty on the MANE Select protein from Ensembl,
+    else a sentence naming it, and a warning when it is UniProt's canonical sequence that nothing ties to the transcript."""
+    src = ctx.annotations.get("protein_source") or {}
+    if not src:
+        return ""
+    transcript = ctx.annotations.get("transcript") or "the transcript"
+    what = f"{src.get('source')} {src.get('id')} ({src.get('length')} aa)"
+    if src.get("unconfirmed"):
+        return (f" Warning: sequence is {what}, UniProt's canonical isoform, because Ensembl gave none for "
+                f"{ctx.annotations.get('protein_id') or transcript}; it may be another isoform than the protein of {transcript} "
+                "(only the wildtype residue was checked).")
+    if ctx.annotations.get("mane_select") and src.get("source") == "Ensembl":
+        return ""
+    basis = "not MANE Select" if not ctx.annotations.get("mane_select") else "MANE Select"
+    return f" Sequence: {what}, the protein of {transcript} ({basis}); positions are numbered along it."
+
+
+def check_residue(seq: str, ref: str, pos: int, ctx: Optional[CaseContext] = None) -> None:
+    """The wildtype residue VEP (or the p. HGVS) gives must be in the sequence at that position, else the tools
+    would score another isoform's residue; the error names the sequence and transcript when `ctx` is given."""
     if pos > len(seq) or seq[pos - 1] != ref:
         found = seq[pos - 1] if pos <= len(seq) else "past the end"
-        raise SkillError(f"the protein sequence has {found} at {pos}, not {ref}; transcript and sequence do not match")
+        which = ""
+        if ctx is not None:
+            src = ctx.annotations.get("protein_source") or {}
+            if src:
+                which = f" ({src.get('source')} {src.get('id')}, {len(seq)} aa, for {ctx.annotations.get('transcript') or 'the transcript'})"
+        raise SkillError(f"the protein sequence{which} has {found} at {pos}, not {ref}; transcript and sequence do not "
+                         "match, so the protein was not scored")
 
 
 def window_properties(seq: str) -> Dict[str, float]:
@@ -136,7 +176,7 @@ class ProteinChange(Skill):
         if ref == alt:
             raise SkillError("synonymous change; the protein sequence is unchanged")
         seq = await protein_sequence(ctx, http)
-        check_residue(seq, ref, pos)
+        check_residue(seq, ref, pos, ctx)
         mutant = seq[: pos - 1] + alt + seq[pos:]
 
         lo, hi = max(0, pos - 1 - WINDOW), min(len(seq), pos + WINDOW)
@@ -151,7 +191,8 @@ class ProteinChange(Skill):
                 "grantham": round(g), "grantham_class": grantham_class(g), "blosum62": b,
                 "volume_change": v_alt - v_ref, "charge_change": CHARGE.get(alt, 0) - CHARGE.get(ref, 0),
                 "hydropathy_change": kd[alt] - kd[ref], "class_change": [CLASS[ref], CLASS[alt]],
-                "window": [lo + 1, hi], "window_wildtype": wt_props, "window_mutant": mut_props}
+                "window": [lo + 1, hi], "window_wildtype": wt_props, "window_mutant": mut_props,
+                "protein": ctx.annotations.get("protein_source")}
 
         residue_rows = [
             ["Class", CLASS[ref], CLASS[alt], "changes" if CLASS[ref] != CLASS[alt] else "same"],
@@ -185,7 +226,8 @@ class ProteinChange(Skill):
                                     "mark_x": pos}))
 
         summary = (f"{label}: {CLASS[ref]} to {CLASS[alt]}, Grantham {round(g)} ({grantham_class(g)}), BLOSUM62 {b:+d}, "
-                   f"volume {v_alt - v_ref:+g} Å³, charge {data['charge_change']:+d}, hydropathy {kd[alt] - kd[ref]:+.1f}.")
+                   f"volume {v_alt - v_ref:+g} Å³, charge {data['charge_change']:+d}, hydropathy {kd[alt] - kd[ref]:+.1f}."
+                   + sequence_note(ctx))
         scores = [
             Score(tool="Protein change", name="Grantham distance", value=round(g), display=f"{round(g)} ({grantham_class(g)})",
                   threshold="0-50 conservative, 51-100 moderately conservative, 101-150 moderately radical, > 150 radical"),

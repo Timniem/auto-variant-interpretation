@@ -21,7 +21,7 @@ import httpx
 from . import biohub
 from .base import CaseContext, Skill, SkillError, SkillResult, View
 from .esm_variant_score import window
-from .protein_change import NAMES, check_residue, parse_change, protein_sequence
+from .protein_change import NAMES, check_residue, parse_change, protein_sequence, sequence_note
 
 TOP = 12  # features in the table
 SPREAD = 30  # residues either side in the charts
@@ -81,7 +81,7 @@ class EsmSaeFeatures(Skill):
         if ref == alt:
             raise SkillError("synonymous change; the sequence does not change")
         seq = await protein_sequence(ctx, http)
-        check_residue(seq, ref, pos)
+        check_residue(seq, ref, pos, ctx)
         wt_seq, p1 = window(seq, pos)
         offset = pos - p1  # residue number = index in window + 1 + offset
         mut_seq = wt_seq[: p1 - 1] + alt + wt_seq[p1:]
@@ -128,7 +128,8 @@ class EsmSaeFeatures(Skill):
 
         summary = ("Each row is a pattern the protein model recognises at this residue. Lost or gained means the "
                    "change switches it off or on, weaker or stronger that it shifts; the description is a guess at "
-                   "what the pattern tracks. Context only, not ACMG evidence.")
+                   "what the pattern tracks. Context only, not ACMG evidence." + sequence_note(ctx))
         data = {"features": [dict(r, status=status(r), description=desc.get(r["feature"])) for r in shown],
-                "counts": counts, "cosine": cosine, "reach": [min(reach), max(reach)]}
+                "counts": counts, "cosine": cosine, "reach": [min(reach), max(reach)],
+                "protein": ctx.annotations.get("protein_source")}
         return self.ok(self.evidence(summary, data, ["https://biohub.ai/esm/protein/about"], [], views))

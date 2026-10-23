@@ -304,7 +304,7 @@ class EsmInverseFoldingTests(unittest.TestCase):
         self.assertIn("wildtype T in 3 of 4", ev.summary)
         self.assertEqual([v.kind for v in ev.views], ["bars", "alignment"])
         rows = ev.views[1].data["rows"]
-        self.assertEqual(rows[0]["seq"], PROTEIN_SEQ[1656:1677])
+        self.assertEqual(rows[0]["seq"], PROTEIN_SEQ[1606:1727])
         self.assertEqual(len(rows), 5)
         self.assertLess(rows[1]["identity"], 100)
         self.assertEqual(ev.scores[1].display, "3 of 4")
@@ -555,7 +555,7 @@ class ToolboxApiTests(unittest.TestCase):
         from tests import test_agents_skills as fx
 
         with patched_http(), mock.patch.object(jobs, "normalize", lambda text, build=None, **kw: [BRCA1]), \
-                mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}), TestClient(main.app) as client:
+                TestClient(main.app) as client:
             job_id = client.post("/jobs", json={"variant": "17-43045712-G-A"}).json()["job_id"]
             for _ in range(100):
                 if client.get(f"/jobs/{job_id}").json()["status"] != "running":
@@ -584,6 +584,185 @@ class ToolboxApiTests(unittest.TestCase):
         self.assertFalse(skills["gnomad"]["toolbox"])
         self.assertEqual(skills["alphagenome_plots"]["labels"]["UBERON:0002107"], "Liver")
         self.assertEqual(missing.status_code, 404)
+
+
+
+# The transcript's protein is another UniProt isoform: 10 extra residues after residue 1000, so its residue
+# 1677 is residue 1667 of the canonical sequence (UniProt features, AlphaFold, ClinVar and gnomAD numbering).
+ISOFORM_SEQ = PROTEIN_SEQ[:1000] + "WWWWWPPPPP" + PROTEIN_SEQ[1000:]
+
+
+def isoform_ctx(pos: int = 1677) -> CaseContext:
+    return CaseContext(variant=BRCA1, ran=["ensembl_vep"], annotations={
+        "gene": "BRCA1", "transcript": "ENST00000ISO", "protein_id": "ENSP00000ISO", "uniprot": "P38398",
+        "uniprot_isoform": "P38398-2", "amino_acids": f"{ISOFORM_SEQ[pos - 1]}/I", "protein_start": pos,
+        "hgvsp": f"ENSP00000ISO.1:p.Thr{pos}Ile", "consequence": ["missense_variant"]})
+
+
+def isoform_http():
+    from tests import test_agents_skills as fx
+
+    real = fx.fake_http
+
+    def iso(request):
+        if "rest.ensembl.org/sequence/id/ENSP00000ISO" in str(request.url):
+            return httpx.Response(200, json={"id": "ENSP00000ISO", "seq": ISOFORM_SEQ})
+        return real(request)
+
+    return mock.patch.object(fx, "fake_http", iso)
+
+
+class IsoformTests(unittest.TestCase):
+    def test_positions_map_through_the_alignment(self):
+        from skills._isoform import map_position
+
+        self.assertEqual(map_position(ISOFORM_SEQ, PROTEIN_SEQ, 1677), 1667)
+        self.assertEqual(map_position(ISOFORM_SEQ, PROTEIN_SEQ, 500), 500)
+        self.assertIsNone(map_position(ISOFORM_SEQ, PROTEIN_SEQ, 1003))  # only the isoform has it
+        self.assertEqual(map_position(PROTEIN_SEQ, PROTEIN_SEQ, 7), 7)
+
+    def test_uniprot_features_on_another_isoform(self):
+        with isoform_http(), patched_http():
+            result = run(registry.run("uniprot_features", isoform_ctx()))
+        self.assertTrue(result.ok, result.error)
+        ev = result.evidence[0]
+        self.assertIn("lies in BRCT 1", ev.summary)
+        self.assertIn("residue 1667 of P38398", ev.summary)
+        self.assertEqual(ev.data["uniprot_position"], 1667)
+        self.assertIn("residue 1677 of P38398-2 (ENST00000ISO) is residue 1667", ev.views[0].caption)
+        self.assertIn('"resi": [1662]', ev.views[2].data["html"])
+
+    def test_isoform_only_residue_is_explained(self):
+        with isoform_http(), patched_http():
+            result = run(registry.run("uniprot_features", isoform_ctx(1003)))
+        self.assertFalse(result.ok)
+        self.assertIn("canonical UniProt isoform P38398 does not have", result.error)
+
+    def test_alphafold_and_landscape_follow_the_canonical_numbering(self):
+        with isoform_http(), patched_http():
+            structure = run(registry.run("protein_structure", isoform_ctx()))
+            landscape = run(registry.run("missense_landscape", isoform_ctx()))
+        self.assertTrue(structure.ok, structure.error)
+        self.assertEqual(structure.evidence[0].data["alphafold"]["position"], 1667)
+        self.assertAlmostEqual(structure.evidence[0].data["alphafold"]["plddt"], 85.0)
+        self.assertIn('"resi": 1667', structure.evidence[0].views[0].data["html"])
+        self.assertTrue(landscape.ok, landscape.error)
+        d = landscape.evidence[0].data
+        self.assertEqual([v["alt"] for v in d["same_change"]], ["I"])
+        self.assertEqual([v["pos"] for v in d["plp_near"]], [1663])
+        self.assertEqual(landscape.evidence[0].views[0].data["mark"], 1667)
+        self.assertIn("is residue 1667 of UniProt's canonical P38398", landscape.evidence[0].summary)
+
+
+class ProteinSequenceSourceTests(unittest.TestCase):
+    """Which protein the sequence-based tools used is named on their result when it is not MANE Select's,
+    and a residue that is not in that sequence stops the tool instead of scoring another isoform."""
+
+    def test_non_mane_transcript_names_its_protein(self):
+        ctx = isoform_ctx()
+        with isoform_http(), patched_http():
+            result = run(registry.run("protein_change", ctx))
+        self.assertTrue(result.ok, result.error)
+        ev = result.evidence[0]
+        self.assertIn("Sequence: Ensembl ENSP00000ISO (", ev.summary)
+        self.assertIn("the protein of ENST00000ISO (not MANE Select)", ev.summary)
+        self.assertEqual(ev.data["protein"], {"source": "Ensembl", "id": "ENSP00000ISO", "length": len(ISOFORM_SEQ)})
+
+    def test_wrong_residue_names_the_sequence(self):
+        ctx = isoform_ctx()
+        ctx.annotations["amino_acids"] = "W/I"  # not what ENSP00000ISO has at 1677
+        with isoform_http(), patched_http():
+            result = run(registry.run("protein_change", ctx))
+        self.assertFalse(result.ok)
+        self.assertIn("(Ensembl ENSP00000ISO, ", result.error)
+        self.assertIn("not W", result.error)
+
+    def test_conservation_checks_the_residue(self):
+        from skills.conservation import Conservation
+
+        ctx = isoform_ctx()
+        ctx.annotations.update({"amino_acids": "W/I", "gene_id": "ENSG00000012048"})
+        with isoform_http(), patched_http():
+            note = run(self._protein(Conservation(), ctx))
+        self.assertIsInstance(note, str)
+        self.assertIn("no orthologue comparison", note)
+
+    @staticmethod
+    async def _protein(skill, ctx):
+        from tests import test_agents_skills as fx
+
+        # Looked up per request, so isoform_http's patch of fake_http applies.
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: fx.fake_http(r))) as http:
+            return await skill._protein(ctx, http)
+
+    def test_uniprot_canonical_without_isoform_is_flagged(self):
+        from skills.protein_change import protein_sequence, sequence_note
+
+        def uniprot_only(request):
+            if "rest.uniprot.org/uniprotkb/P38398.fasta" in str(request.url):
+                return httpx.Response(200, text=">sp|P38398\n" + PROTEIN_SEQ)
+            return httpx.Response(404)
+
+        ctx = CaseContext(variant=BRCA1, annotations={"transcript": "ENST00000OTHER", "uniprot": "P38398"})
+
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(uniprot_only)) as http:
+                return await protein_sequence(ctx, http)
+
+        self.assertEqual(run(go()), PROTEIN_SEQ)
+        self.assertTrue(ctx.annotations["protein_source"]["unconfirmed"])
+        self.assertIn("Warning: sequence is UniProt P38398", sequence_note(ctx))
+
+    def test_mane_select_from_ensembl_adds_nothing(self):
+        from skills.protein_change import sequence_note
+
+        ctx = CaseContext(variant=BRCA1, annotations={"mane_select": "NM_007294.4",
+                                                      "protein_source": {"source": "Ensembl", "id": "ENSP1", "length": 10}})
+        self.assertEqual(sequence_note(ctx), "")
+
+    def test_grch37_uses_the_grch37_ensembl_server(self):
+        from skills.protein_change import protein_sequence
+
+        seen = []
+
+        def ensembl(request):
+            seen.append(str(request.url))
+            return httpx.Response(200, json={"id": "ENSP1", "seq": "MAT"})
+
+        v37 = BRCA1.model_copy(update={"build": "GRCh37"}) if hasattr(BRCA1, "model_copy") else BRCA1.copy(update={"build": "GRCh37"})
+        ctx = CaseContext(variant=v37, annotations={"protein_id": "ENSP1"})
+
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(ensembl)) as http:
+                return await protein_sequence(ctx, http)
+
+        self.assertEqual(run(go()), "MAT")
+        self.assertTrue(seen[0].startswith("https://grch37.rest.ensembl.org/sequence/id/ENSP1"))
+
+    def test_clinvar_matches_the_residue_in_mane_numbering(self):
+        # Interpreted on an isoform where the residue is 1677; ClinVar names it 1667 along NM_007294 (MANE Select).
+        from tests.test_agents_skills import CLINVAR_SUMMARY
+
+        same_aa = {"accession": "VCV000066666", "title": "NM_007294.4(BRCA1):c.5000C>G (p.Thr1667Ile)",
+                   "germline_classification": {"description": "Pathogenic", "review_status": "reviewed by expert panel"},
+                   "variation_set": [{"canonical_spdi": "NC_000017.11:43045711:G:C"}]}
+        ctx = CaseContext(variant=BRCA1, annotations={
+            "consequence": ["missense_variant"], "amino_acids": "T/I", "protein_start": 1677,
+            "mane": {"transcript": "ENST00000357654", "hgvsp": "ENSP00000350283.3:p.Thr1667Ile"}})
+        with patched_http(), mock.patch.dict(CLINVAR_SUMMARY["result"], {"66666": same_aa}):
+            result = run(registry.run("clinvar", ctx))
+        residue = next(e for e in result.evidence if e.data.get("match") == "residue")
+        self.assertEqual([r["accession"] for r in residue.data["same_change_plp"]], ["VCV000066666"])
+        self.assertIn("residue 1677 (residue 1667 of the MANE Select protein", residue.summary)
+
+    def test_alphamissense_on_a_non_canonical_transcript_is_flagged(self):
+        from skills.ensembl_vep import predictor_scores
+
+        am = {"alphamissense": {"am_pathogenicity": 0.9, "am_class": "likely_pathogenic"}}
+        off = next(s for s in predictor_scores(am) if s.tool == "AlphaMissense")
+        on = next(s for s in predictor_scores({**am, "canonical": 1}) if s.tool == "AlphaMissense")
+        self.assertIn("non-canonical transcript", off.threshold)
+        self.assertNotIn("non-canonical", on.threshold)
 
 
 if __name__ == "__main__":

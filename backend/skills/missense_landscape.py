@@ -22,6 +22,7 @@ from ._ncbi import eutil
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
 from .clinvar import review_stars
 from .gnomad import GNOMAD_API
+from ._isoform import canonical_position
 from .protein_change import NAMES, THREE, parse_change
 from .uniprot_features import REGION_COLOURS, STRUCTURE_REGIONS, UNIPROT_JSON, parse_features
 
@@ -198,8 +199,23 @@ class MissenseLandscape(Skill):
         label = f"p.{NAMES[ref]}{pos}{NAMES[alt]}"
         notes: List[str] = []
 
-        clinvar, gnomad, entry = await asyncio.gather(clinvar_missense(http, gene), gnomad_missense(http, gene),
-                                                      self._uniprot(http, ctx.annotations.get("uniprot")), return_exceptions=True)
+        clinvar, gnomad, mapping = await asyncio.gather(clinvar_missense(http, gene), gnomad_missense(http, gene),
+                                                        canonical_position(ctx, http, ref, pos), return_exceptions=True)
+        # ClinVar, gnomAD and UniProt number residues along the canonical protein (MANE Select); this transcript
+        # may be another isoform, numbered differently.
+        entry = None
+        if isinstance(mapping, BaseException):
+            if isinstance(mapping, SkillError) and ctx.annotations.get("mane"):  # not on MANE Select
+                notes.append(f"{mapping}; the plot is numbered along the canonical protein, so this residue is not marked reliably")
+            try:
+                entry = await self._uniprot(http, ctx.annotations.get("uniprot"))
+            except httpx.HTTPError:
+                entry = None
+        else:
+            entry = mapping["entry"]
+            if mapping["note"]:
+                notes.append(mapping["note"] + ", as ClinVar, gnomAD and UniProt number it")
+                pos = mapping["position"]
         if isinstance(clinvar, Exception):
             notes.append(f"ClinVar unavailable ({clinvar.__class__.__name__}: {clinvar})")
             clinvar, clinvar_info = [], None
@@ -211,8 +227,6 @@ class MissenseLandscape(Skill):
         if isinstance(gnomad, Exception):
             notes.append(f"gnomAD unavailable ({gnomad.__class__.__name__}: {gnomad})")
             gnomad = []
-        if isinstance(entry, Exception):
-            entry = None
         if not clinvar and not gnomad:
             raise SkillError("; ".join(notes) or f"no missense variants found for {gene}")
 

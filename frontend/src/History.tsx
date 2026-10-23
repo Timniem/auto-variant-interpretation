@@ -1,6 +1,6 @@
 // Sidebar history: jobs still running (they keep going in the background) and every finished
 // job saved on the backend; both can be opened.
-import { FileText, X } from 'lucide-react'
+import { FileText, Share2, X } from 'lucide-react'
 import type { HistoryEntry, RuleSet } from './api'
 import { Dots } from './Dots'
 import { DATE_LOCALE, shortSeq } from './utils'
@@ -69,6 +69,7 @@ export function HistoryPanel({ entries, activeId, onOpen, onDelete, ruleSet }: {
                 }`}
               >
                 <div className="flex items-center gap-1.5">
+                  {e.shared && <Share2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-label="Shared analysis" />}
                   {e.kind === 'vcf' && <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />}
                   <span className="truncate font-medium">{title(e)}</span>
                 </div>

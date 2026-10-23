@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS variants (
     failed_tools INTEGER DEFAULT 0,
     genes TEXT,                 -- JSON: protein-coding genes (a CNV's overlapped genes, an SV's cut genes; else the gene)
     length INTEGER,             -- CNVs and SVs: affected bases (insertions: inserted bases)
+    computed_classification TEXT, -- the class the rules and clinical evidence give, before a manual class
+    override_class TEXT,        -- a class the curator set by hand, kept through reruns
+    override_reason TEXT,       -- encrypted; required with override_class
+    override_at REAL,
     chain TEXT,
     job_id TEXT,
     created_at REAL,
@@ -87,7 +91,9 @@ def _db() -> Iterator[sqlite3.Connection]:
             con.execute("PRAGMA foreign_keys = ON")
             con.executescript(SCHEMA)
             have = {r[1] for r in con.execute("PRAGMA table_info(variants)")}
-            for column, kind in (("genes", "TEXT"), ("length", "INTEGER")):  # databases made before these columns
+            for column, kind in (("genes", "TEXT"), ("length", "INTEGER"), ("computed_classification", "TEXT"),
+                                 ("override_class", "TEXT"), ("override_reason", "TEXT"), ("override_at", "REAL")):
+                # databases made before these columns
                 if column not in have:
                     con.execute(f"ALTER TABLE variants ADD COLUMN {column} {kind}")
             yield con
@@ -146,7 +152,9 @@ def _summary(result: Dict[str, Any]) -> Dict[str, Any]:
         "hgvsp": ann.get("hgvsp"),
         "consequence": ", ".join(consequence) if isinstance(consequence, list) else consequence,
         "classification": acmg.get("classification"),
-        "auto_classification": (acmg.get("auto") or {}).get("classification") or acmg.get("classification"),
+        "auto_classification": (acmg.get("auto") or {}).get("classification") or (acmg.get("override") or {}).get("computed")
+        or acmg.get("classification"),
+        "computed_classification": (acmg.get("override") or {}).get("computed") or acmg.get("classification"),
         "classifications": json.dumps({fw: a.get("classification") for fw, a in by_fw.items()}),
         "criteria": json.dumps({fw: counted(a) for fw, a in by_fw.items()}),
         "clinvar": json.dumps({k: clinvar.get(k) for k in ("classification", "stars", "agreement")}) if clinvar else None,
@@ -181,6 +189,13 @@ def _evidence(con: sqlite3.Connection, variant_id: str) -> List[Dict[str, Any]]:
              "reference": r["reference"] or "", "created_at": r["created_at"], "updated_at": r["updated_at"]} for r in rows]
 
 
+def _override(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+    """The curator's manual class of a stored variant, or None."""
+    if not row or not row["override_class"]:
+        return None
+    return {"classification": row["override_class"], "reason": _dec(row["override_reason"]) or "", "updated_at": row["override_at"]}
+
+
 def _row(con: sqlite3.Connection, variant_id: str) -> Optional[sqlite3.Row]:
     return con.execute("SELECT * FROM variants WHERE variant_id = ?", (variant_id,)).fetchone()
 
@@ -201,7 +216,8 @@ def _info(row: sqlite3.Row, evidence: List[Dict[str, Any]], days: Optional[int] 
     days = stale_after_days() if days is None else days
     return {"created_at": row["created_at"], "updated_at": row["updated_at"], "stale": is_stale(row["updated_at"], days),
             "stale_after_days": days, "chain": row["chain"], "job_id": row["job_id"],
-            "comment": _dec(row["comment"]) or "", "comment_updated_at": row["comment_updated_at"], "evidence": evidence}
+            "comment": _dec(row["comment"]) or "", "comment_updated_at": row["comment_updated_at"], "evidence": evidence,
+            "override": _override(row)}
 
 
 def store(result: Dict[str, Any], case: Dict[str, Any], prefetch: Dict[str, Any], chain: str, job_id: str,
@@ -218,7 +234,7 @@ def store(result: Dict[str, Any], case: Dict[str, Any], prefetch: Dict[str, Any]
         existing = _row(con, variant_id)
         if existing and updated_at and (existing["updated_at"] or 0) >= updated_at:
             return  # importing an older copy
-        summary = _summary(manual_evidence.apply(result, _evidence(con, variant_id)))
+        summary = _summary(manual_evidence.apply(result, _evidence(con, variant_id), _override(existing)))
         cols = {**summary, "chain": chain, "job_id": job_id, "updated_at": now, "data": blob}
         if existing:
             con.execute(f"UPDATE variants SET {', '.join(f'{k} = ?' for k in cols)} WHERE variant_id = ?",
@@ -262,9 +278,10 @@ def merge_duplicates() -> int:
         for key, members in groups.items():
             if len(members) == 1 and members[0][0]["variant_id"] == key:
                 row, data = members[0]
-                if row["genes"] is None:  # stored before the genes and length columns
-                    summary = _summary(manual_evidence.apply(data["result"], _evidence(con, key)))
-                    con.execute("UPDATE variants SET genes = ?, length = ? WHERE variant_id = ?", (summary["genes"], summary["length"], key))
+                if row["genes"] is None or row["computed_classification"] is None:  # stored before these columns
+                    summary = _summary(manual_evidence.apply(data["result"], _evidence(con, key), _override(row)))
+                    con.execute("UPDATE variants SET genes = ?, length = ?, computed_classification = ? WHERE variant_id = ?",
+                                (summary["genes"], summary["length"], summary["computed_classification"], key))
                 continue
             newest_row, newest = members[-1]  # ordered by updated_at
             comments: List[str] = []
@@ -288,11 +305,14 @@ def merge_duplicates() -> int:
                 con.execute("INSERT INTO evidence (variant_id, code, strength, points, note, reference, created_at, updated_at) "
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                             (key, e["code"], e["strength"], e["points"], _enc(e["note"]), e["reference"], e["created_at"], e["updated_at"]))
-            summary = _summary(manual_evidence.apply(newest["result"], evidence))
+            overridden = next((r for r, _ in reversed(members) if r["override_class"]), None)  # the newest manual class
+            summary = _summary(manual_evidence.apply(newest["result"], evidence, _override(overridden)))
             cols = {**summary, "variant_id": key, "chain": newest_row["chain"], "job_id": newest_row["job_id"],
                     "created_at": created, "updated_at": newest_row["updated_at"],
                     "data": _enc(json.dumps(newest, default=str)),
-                    "comment": _enc("\n\n".join(comments)) if comments else None, "comment_updated_at": comment_at if comments else None}
+                    "comment": _enc("\n\n".join(comments)) if comments else None, "comment_updated_at": comment_at if comments else None,
+                    **({"override_class": overridden["override_class"], "override_reason": overridden["override_reason"],
+                        "override_at": overridden["override_at"]} if overridden else {})}
             con.execute(f"INSERT INTO variants ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", tuple(cols.values()))
             changed += sum(row["variant_id"] != key for row, _ in members)
         if changed:
@@ -328,7 +348,7 @@ def curated(result: Dict[str, Any], reused: bool = False) -> Dict[str, Any]:
     except sqlite3.Error as exc:
         log.warning("variant database not readable: %s", exc)
         return result
-    out = manual_evidence.apply(result, evidence)
+    out = manual_evidence.apply(result, evidence, _override(row))
     out["database"] = {**_info(row, evidence), "reused": reused, "evidence_kind": manual_evidence.kind(result)}
     return out
 
@@ -352,7 +372,8 @@ def _entry(row: sqlite3.Row, evidence: List[Dict[str, Any]], days: Optional[int]
     return {"variant_id": row["variant_id"], "build_variant_id": row["build_variant_id"], "variant_type": row["variant_type"],
             "sv_type": row["sv_type"], "gene": row["gene"], "hgvsc": row["hgvsc"], "hgvsp": row["hgvsp"],
             "consequence": row["consequence"], "classification": row["classification"],
-            "auto_classification": row["auto_classification"], "classifications": load(row["classifications"]) or {},
+            "auto_classification": row["auto_classification"],
+            "computed_classification": row["computed_classification"] or row["classification"], "classifications": load(row["classifications"]) or {},
             "criteria": load(row["criteria"]) or {}, "clinvar": load(row["clinvar"]), "failed_tools": row["failed_tools"] or 0,
             "genes": load(row["genes"]) or ([row["gene"]] if row["gene"] else []), "length": row["length"],
             "evidence_kind": EVIDENCE_KIND.get(row["variant_type"], "acmg"), **_info(row, evidence, days)}
@@ -370,9 +391,38 @@ def listing() -> Dict[str, Any]:
         return {"stale_after_days": days, "variants": [_entry(r, evidence.get(r["variant_id"], []), days) for r in rows]}
 
 
-def set_curation(variant_id: str, comment: Optional[str], evidence: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
-    """Replace a variant's comment (None: keep it) and clinical evidence (None: keep it). Evidence is checked first;
-    ValueError names what cannot be counted. Returns the curated result. KeyError: not stored."""
+def export_records(variant_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Stored variants for an export (services/export.py), newest first: each one's listing entry, curated result,
+    case and tool results. `variant_ids`: only these, in this order (None: all). Rows that cannot be read are left out."""
+    days = stale_after_days()
+    with _db() as con:
+        if variant_ids is None:
+            rows = con.execute("SELECT * FROM variants ORDER BY updated_at DESC").fetchall()
+        else:
+            found = {r["variant_id"]: r for r in con.execute(
+                f"SELECT * FROM variants WHERE variant_id IN ({', '.join('?' * len(variant_ids))})", variant_ids).fetchall()} \
+                if variant_ids else {}
+            rows = [found[v] for v in dict.fromkeys(variant_ids) if v in found]
+        out = []
+        for row in rows:
+            data = _data(row)
+            if not data:
+                continue
+            evidence = _evidence(con, row["variant_id"])
+            out.append({"entry": _entry(row, evidence, days), "evidence": evidence, "override": _override(row), "data": data})
+    return [{"entry": r["entry"], "result": manual_evidence.apply(r["data"]["result"], r["evidence"], r["override"]),
+             "case": r["data"].get("case"), "prefetch": r["data"].get("prefetch")} for r in out]
+
+
+_KEEP: Any = object()
+
+
+def set_curation(variant_id: str, comment: Optional[str], evidence: Optional[List[Dict[str, Any]]],
+                 override: Any = _KEEP) -> Dict[str, Any]:
+    """Replace a variant's comment (None: keep it), clinical evidence (None: keep it) and manual class
+    ({classification, reason}; None or an empty class removes it; not given: keep it). Everything is checked
+    first; ValueError names what cannot be used. Returns the curated result. KeyError: not stored."""
+    clean_override = _KEEP if override is _KEEP else manual_evidence.check_override(override)
     with _db() as con:
         row = _row(con, variant_id)
         if not row:
@@ -397,7 +447,13 @@ def set_curation(variant_id: str, comment: Optional[str], evidence: Optional[Lis
         if comment is not None and comment.strip() != (_dec(row["comment"]) or ""):
             con.execute("UPDATE variants SET comment = ?, comment_updated_at = ? WHERE variant_id = ?",
                         (_enc(comment.strip()), now if comment.strip() else None, variant_id))
-        summary = _summary(manual_evidence.apply(result, _evidence(con, variant_id)))
+        if clean_override is not _KEEP:
+            before = _override(row)
+            same = bool(before and clean_override) and all(before[k] == clean_override[k] for k in ("classification", "reason"))
+            con.execute("UPDATE variants SET override_class = ?, override_reason = ?, override_at = ? WHERE variant_id = ?",
+                        (clean_override["classification"], _enc(clean_override["reason"]),
+                         before["updated_at"] if same else now, variant_id) if clean_override else (None, None, None, variant_id))
+        summary = _summary(manual_evidence.apply(result, _evidence(con, variant_id), _override(_row(con, variant_id))))
         con.execute(f"UPDATE variants SET {', '.join(f'{k} = ?' for k in summary)} WHERE variant_id = ?",
                     (*summary.values(), variant_id))
     return curated(result)
@@ -423,7 +479,7 @@ def import_history() -> int:
     count = 0
     for path in sorted(history.HISTORY_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime):
         record = history.load(path.stem)
-        if not record:
+        if not record or record.get("shared"):  # a colleague's shared analysis is not this instance's annotation
             continue
         for result in record.get("results") or []:
             vid = (result.get("variant") or {}).get("variant_id")

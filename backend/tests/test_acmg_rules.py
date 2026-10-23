@@ -49,6 +49,55 @@ class AcmgRulesTests(unittest.TestCase):
         self.assertEqual(out["classification"], "Likely pathogenic")  # Table 5: 1 strong + 1 moderate
         self.assertNotIn("BS1", codes(out))
 
+    def test_moderate_pvs1_still_blocks_pp3_and_the_row_says_why(self):
+        # AGRN c.3632-1G>A-like: canonical acceptor, in-frame skip of < 10% of the protein gives PVS1 moderate.
+        # CADD 33 and SpliceAI 0.99 predict the same loss of function PVS1 counts, so no PP3 (Walker 2023): VUS.
+        results = [
+            result("gnomad", {"found": False, "af": 0.0}),
+            result("ensembl_vep", {}, [score("CADD", 33.0), score("SpliceAI", 0.99)]),
+            result("pvs1_helper", {"applies": True, "strength": "moderate", "lof_mechanism": True, "consequence": "splice_acceptor_variant"}),
+        ]
+        out = apply_rules(ctx(["splice_acceptor_variant"], moi=("AR",)), results)
+        self.assertEqual(codes(out), {"PM2": "supporting", "PVS1": "moderate"})
+        self.assertEqual((out["points"], out["classification"]), (3, "Uncertain significance"))
+        rows = {c["name"]: c for c in out["categories"]}
+        computational = rows["Computational (counted once)"]["note"]
+        self.assertTrue(computational.startswith("PP3 not added") and "SpliceAI 0.99" in computational and "PVS1" in computational)
+        self.assertIsNone(rows["Null variant"]["note"])  # PVS1 met
+        self.assertIn("curator", rows["Patients and families"]["note"])
+        self.assertNotIn("PubMed", rows["Functional"]["sources"] + rows["Patients and families"]["sources"])
+
+    def test_calibrated_predictors_that_disagree_give_neither(self):
+        # REVEL 0.267 says BP4 supporting, AlphaMissense 0.793 reaches its calibrated PP3 level (Bergquist 2025).
+        results = [
+            result("gnomad", {"found": False, "af": 0.0}),
+            result("ensembl_vep", {}, [score("REVEL", 0.267), score("CADD", 23.4), score("AlphaMissense", 0.793), score("SpliceAI", 0.0)]),
+        ]
+        out = apply_rules(ctx(["missense_variant"], moi=("AD",)), results)
+        self.assertEqual(codes(out), {"PM2": "supporting"})
+        row = {c["name"]: c for c in out["categories"]}["Computational (counted once)"]
+        self.assertTrue(row["note"].startswith("BP4 not applied") and "AlphaMissense 0.793" in row["note"])
+        with mock.patch.dict(RULES, {"computational_conflict": "primary"}):
+            out = apply_rules(ctx(["missense_variant"], moi=("AD",)), results)
+        self.assertEqual(codes(out), {"PM2": "supporting", "BP4": "supporting"})
+        row = {c["name"]: c for c in out["categories"]}["Computational (counted once)"]
+        self.assertIn("disagrees", row["note"])
+
+    def test_computational_row_says_which_tool_decided(self):
+        def run(am):
+            out = apply_rules(ctx(["missense_variant"], moi=("AD",)), [
+                result("ensembl_vep", {}, [score("REVEL", 0.80), score("AlphaMissense", am)])])
+            return codes(out), {c["name"]: c for c in out["categories"]}["Computational (counted once)"]["note"]
+        found, note = run(0.95)
+        self.assertEqual(found["PP3"], "moderate")
+        self.assertIn("REVEL decides", note)
+        self.assertIn("AlphaMissense agrees", note)
+        found, note = run(0.5)  # neutral range: no say
+        self.assertEqual(found["PP3"], "moderate")
+        self.assertIn("neutral range", note)
+        found, _ = run(0.12)  # calibrated benign: holds REVEL's PP3 back
+        self.assertNotIn("PP3", found)
+
     def test_full_pvs1_does_not_also_take_pp3(self):
         out = apply_rules(ctx(["stop_gained"]), [
             result("gnomad", {"found": False}), result("ensembl_vep", {}, [score("SpliceAI", 0.5)]),
@@ -107,35 +156,7 @@ class AcmgRulesTests(unittest.TestCase):
         self.assertEqual(codes(fn), {"PS3": "strong"})
 
 
-class LiteratureRulesTests(unittest.TestCase):
-    def paper(self, pmid, **facts):
-        return {"pmid": pmid, "stance": "pathogenic", "retrieved": True, **facts}
-
-    def test_papers_add_functional_patient_and_family_evidence(self):
-        out = apply_rules(ctx(["missense_variant"]), [result("gnomad", {"found": False})], [
-            self.paper("1", functional="damaging", probands=2),
-            self.paper("2", functional="damaging", probands=1, de_novo="confirmed", meioses=5),
-            {"pmid": "3", "stance": "not_about_variant", "functional": "damaging", "probands": 9, "retrieved": True},
-        ])
-        # PS3 from papers stays supporting (Brnich); the de novo proband is not counted again for PS4;
-        # one confirmed de novo is PS2_Moderate (SVI de novo).
-        self.assertEqual(codes(out), {"PM2": "supporting", "PS3": "supporting", "PS4": "moderate", "PS2": "moderate", "PP1": "moderate"})
-        self.assertEqual((out["points"], out["classification"]), (8, "Likely pathogenic"))
-        ps3 = next(c for c in out["criteria"] if c["code"] == "PS3")
-        self.assertIn("PMID 1, PMID 2", ps3["rationale"])
-        self.assertIn("Brnich", ps3["ref"])
-        self.assertIsNone(next(c for c in out["criteria"] if c["code"] == "PS4")["departure"])
-
-    def test_functional_counts_once_and_ps4_needs_rarity(self):
-        maved = result("mavedb_functional", {"score_sets": [{"match": "this variant", "title": "SGE", "score": -2.0,
-                                                               "classification": {"criterion": "PS3", "strength": "strong", "label": "abnormal"}}]})
-        out = apply_rules(ctx(["missense_variant"]), [maved, result("gnomad", {"found": True, "ac": 300, "af": 0.0003})],
-                          [self.paper("1", functional="damaging", probands=3)])
-        self.assertEqual([c["code"] for c in out["criteria"]].count("PS3"), 1)
-        self.assertEqual(next(c for c in out["criteria"] if c["code"] == "PS3")["source"], "MaveDB")
-        self.assertNotIn("PS4", codes(out))
-        self.assertTrue(any("PS4 needs" in n for n in out["notes"]))
-
+class SourceTests(unittest.TestCase):
     def test_every_criterion_names_its_source_and_reference(self):
         out = apply_rules(ctx(["splice_donor_variant"]), [
             result("gnomad", {"found": False}), result("ensembl_vep", {}, [score("SpliceAI", 0.9)]),
@@ -146,12 +167,6 @@ class LiteratureRulesTests(unittest.TestCase):
         departures = {c["code"]: c["departure"] for c in out["criteria"]}
         self.assertEqual(departures, {"PM2": None, "PVS1": None})  # follows ACMG 2015 and ClinGen SVI
         self.assertIn("SVI PM2", next(c for c in out["criteria"] if c["code"] == "PM2")["ref"])
-
-    def test_one_patient_is_not_ps4(self):
-        out = apply_rules(ctx(["missense_variant"]), [result("gnomad", {"found": False})],
-                          [{"pmid": "1", "stance": "pathogenic", "probands": 1, "retrieved": True}])
-        self.assertNotIn("PS4", codes(out))
-        self.assertTrue(any("multiple unrelated patients" in n for n in out["notes"]))
 
 
 if __name__ == "__main__":

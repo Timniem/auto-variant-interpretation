@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from .base import CaseContext, Score, Skill, SkillError, SkillResult, View
-from .protein_change import CLASS, NAMES, parse_change, protein_sequence
+from .protein_change import CLASS, NAMES, check_residue, parse_change, protein_sequence, sequence_note
 
 COMPARA = "https://rest.ensembl.org/homology/id/human/{gene_id}"
 UCSC_TRACK = "https://api.genome.ucsc.edu/getData/track"
@@ -150,6 +150,10 @@ class Conservation(Skill):
         if not gene_id:
             return "no Ensembl gene ID, so no orthologue alignment"
         seq = await protein_sequence(ctx, http)
+        try:
+            check_residue(seq, ref, pos, ctx)
+        except SkillError as exc:
+            return f"no orthologue comparison: {exc}"
         params = [("type", "orthologues"), ("sequence", "protein"), ("aligned", "1")] + [("target_species", s) for s, _ in SPECIES]
         try:
             r = await http.get(COMPARA.format(gene_id=gene_id), params=params, headers={"Accept": "application/json"})
@@ -195,6 +199,9 @@ class Conservation(Skill):
         if similar:
             summary += f"; a similar ({CLASS[ref]}) residue in {', '.join(similar)}"
         summary += f"; regional conservation {prof[pos - 1]:.2f}"
+        note = sequence_note(ctx).strip().rstrip(".")
+        if note:
+            summary += f" ({note[0].lower() + note[1:]})"
         direction = "benign" if mutant else ("pathogenic" if len(same) == len(orths) - len(gaps) and len(orths) >= 8 else None)
         scores = [Score(tool="Conservation", name="species with wildtype residue", value=len(same),
                         display=f"{len(same)} of {len(orths)}" + (f", mutant {NAMES[alt]} in {', '.join(mutant)}" if mutant else ""),
@@ -202,7 +209,8 @@ class Conservation(Skill):
                         threshold="invariant to distant species suggests the residue matters; the mutant residue occurring "
                                   "naturally in an orthologue argues against damage (supporting context, not ACMG-calibrated)")]
         data = {"orthologues": len(orths), "wildtype_in": same, "mutant_in": mutant, "similar_in": similar, "gap_in": gaps,
-                "residue_by_species": at_site, "regional_conservation": prof[pos - 1]}
+                "residue_by_species": at_site, "regional_conservation": prof[pos - 1],
+                "protein": ctx.annotations.get("protein_source")}
         return views, scores, summary, data
 
     async def _dna(self, http: httpx.AsyncClient, chrom: str, pos: int, ref_len: int) -> Tuple[List[View], List[Score], str, Dict[str, Any]]:

@@ -140,7 +140,7 @@ class LovdTests(unittest.TestCase):
     def test_shown_next_to_the_classification_and_in_the_report(self):
         ctx = CaseContext(variant=BRCA1, annotations=dict(ANN))
         lovd_result = run_lovd(ctx, FakeLovd())
-        acmg = apply_rules(ctx, [lovd_result], [])
+        acmg = apply_rules(ctx, [lovd_result])
         call = acmg["lovd"][0]
         self.assertEqual((call["instance"], call["entries"]), ("Global Variome shared LOVD", 2))
         self.assertEqual(call["source"]["url"], f"{SHARED}/genes/BRCA1")

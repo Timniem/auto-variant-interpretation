@@ -19,9 +19,11 @@ SOURCE = "auto-variant-interpreter"
 # Fixed fields: (key in the per-variant values, ID, Type, Description)
 FIXED = [
     ("variant", "VI_VARIANT", "String", "Variant as interpreted: GRCh38 chrom-pos-ref-alt (after normalization and liftover)"),
-    ("gene", "VI_GENE", "String", "Gene (Ensembl VEP, MANE Select transcript where there is one)"),
+    ("gene", "VI_GENE", "String", "Gene (Ensembl VEP, the transcript with the highest impact; MANE Select on a tie)"),
     ("hgvsc", "VI_HGVSC", "String", "HGVS c. description (Ensembl VEP)"),
     ("hgvsp", "VI_HGVSP", "String", "HGVS p. description (Ensembl VEP)"),
+    ("mane_hgvsc", "VI_MANE_HGVSC", "String",
+     "HGVS c. description on the MANE Select transcript, when the variant was interpreted on another transcript"),
     ("consequence", "VI_CONSEQUENCE", "String", "Consequence terms, separated by |"),
     ("acmg_class", "VI_ACMG_CLASS", "String", "Predicted class (ACMG/AMP; for CNVs and SVs the ACMG/ClinGen CNV points)"),
     ("acmg_criteria", "VI_ACMG_CRITERIA", "String",
@@ -108,6 +110,7 @@ def variant_values(result: Dict[str, Any], rule_set: Optional[str] = None) -> Di
         "gene": annotations.get("gene"),
         "hgvsc": annotations.get("hgvsc"),
         "hgvsp": annotations.get("hgvsp"),
+        "mane_hgvsc": (annotations.get("mane") or {}).get("hgvsc"),
         "consequence": "|".join(consequence) if isinstance(consequence, list) else consequence,
         "acmg_class": acmg.get("classification"),
         "acmg_criteria": "|".join(_criterion(c) for c in criteria) or None,

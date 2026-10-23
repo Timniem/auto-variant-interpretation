@@ -8,7 +8,13 @@ key as the API keys (settings.encrypt: VARIANT_INTERPRETER_SECRET_KEY, else .loc
 and written with mode 600. Files saved before encryption are encrypted at
 startup (encrypt_stored). A file that cannot be decrypted (the key changed) is
 skipped, with a warning in the backend log.
+
+A VCF job is interpreted in rounds ("Classify next"), so the records it has not
+read yet are kept beside it in <id>.rest: gzipped, then encrypted the same way.
 """
+
+import base64
+import gzip
 
 import json
 import logging
@@ -40,7 +46,7 @@ def save(record: Dict[str, Any]) -> None:
 
 def _write(path: Path, text: str) -> None:
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(settings.encrypt(text))
@@ -72,11 +78,40 @@ def load(job_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _rest_path(job_id: str) -> Optional[Path]:
+    return HISTORY_DIR / f"{job_id}.rest" if _ID.match(job_id) else None
+
+
+def save_rest(job_id: str, records: List[str]) -> None:
+    """The VCF records a job has not read yet; none left removes the file."""
+    path = _rest_path(job_id)
+    if not path:
+        return
+    if not records:
+        path.unlink(missing_ok=True)
+        return
+    _write(path, base64.b64encode(gzip.compress("\n".join(records).encode())).decode())
+
+
+def load_rest(job_id: str) -> List[str]:
+    path = _rest_path(job_id)
+    if not path or not path.exists():
+        return []
+    try:
+        text = _read(path)
+        return gzip.decompress(base64.b64decode(text)).decode().split("\n") if text else []
+    except (OSError, ValueError):
+        return []
+
+
 def delete(job_id: str) -> bool:
     path = _path(job_id)
     if not path or not path.exists():
         return False
     path.unlink()
+    rest = _rest_path(job_id)
+    if rest:
+        rest.unlink(missing_ok=True)
     return True
 
 
@@ -90,7 +125,7 @@ def entry(record: Dict[str, Any]) -> Dict[str, Any]:
                          "classification": (r.get("acmg") or {}).get("classification"),
                          "classifications": {fw: a.get("classification") for fw, a in (r.get("acmg_by_framework") or {}).items()}})
     return {"id": record["id"], "kind": record.get("kind"), "input": record.get("input"), "status": record.get("status"),
-            "created_at": record.get("created_at"), "variants": variants}
+            "created_at": record.get("created_at"), "variants": variants, "shared": bool(record.get("shared"))}
 
 
 def listing() -> List[Dict[str, Any]]:

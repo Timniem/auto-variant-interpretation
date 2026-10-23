@@ -7,13 +7,15 @@ import { ChevronDown, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 type All = { open: boolean; version: number }
 const AllContext = createContext<All>({ open: true, version: 0 })
 
-export function CollapseGroup({ children, label }: { children: ReactNode; label: string }) {
+// `leading` sits at the left of the control row (e.g. Share analysis).
+export function CollapseGroup({ children, label, leading }: { children: ReactNode; label: string; leading?: ReactNode }) {
   const [all, setAll] = useState<All>({ open: true, version: 0 })
   const set = (open: boolean) => setAll((a) => ({ open, version: a.version + 1 }))
   return (
     <AllContext.Provider value={all}>
-      <div className="flex justify-end gap-1">
-        <button type="button" onClick={() => set(false)} className={BAR} aria-label={`Collapse all ${label}`}>
+      <div className="flex items-center gap-1">
+        {leading}
+        <button type="button" onClick={() => set(false)} className={`ml-auto ${BAR}`} aria-label={`Collapse all ${label}`}>
           <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden /> Collapse all
         </button>
         <button type="button" onClick={() => set(true)} className={BAR} aria-label={`Expand all ${label}`}>

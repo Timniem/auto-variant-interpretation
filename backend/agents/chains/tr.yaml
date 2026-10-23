@@ -4,9 +4,7 @@
 #   prefetch: gnomad_str (disease loci: ranges, repeat units, gnomAD allele sizes), repeat_loci (STRchive: the
 #             same for loci gnomAD lacks), trexplorer (population allele sizes for every other repeat).
 #             services/tr_rules.py classifies by range at disease loci and by population length elsewhere.
-#   agents:   none yet.
 name: tr
 description: Tandem repeats, classified by repeat count against disease ranges (gnomAD STR) or population lengths (TRExplorer).
 prefetch: [gnomad_str, repeat_loci, trexplorer]
-agents: []
 listed: false

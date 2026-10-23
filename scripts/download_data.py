@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Download the local population files the CNV and SV tools read into the DATA folder (next to backend/).
+"""Download the local files the CNV, SV and mtDNA tools read into the DATA folder (next to backend/).
 
     python scripts/download_data.py            # all of them, skipping files already there
     python scripts/download_data.py --force    # download again
-    python scripts/download_data.py dgv        # only some: decipher, dgv, colorsdb, ncbi, omim
+    python scripts/download_data.py dgv        # only some: decipher, dgv, colorsdb, ncbi, omim, mitomap, mitotip
 
 Files:
   decipher  DECIPHER population CNVs  -> DATA/population_cnv_grch38.txt   (deciphergenomics.org, decompressed)
@@ -13,6 +13,8 @@ Files:
   ncbi      OMIM gene-disease pairs   -> DATA/gene_condition_source_id    (NCBI/ClinVar FTP: OMIM morbid status)
   omim      OMIM entries              -> DATA/mim2gene.txt                (omim.org, the one file OMIM offers without
                                          registration: which genes have an OMIM entry, and their MIM numbers)
+  mitomap   MITOMAP mtDNA variants    -> DATA/mitomap_disease.vcf, DATA/mitomap_polymorphisms.vcf (mitomap.org VCF feeds)
+  mitotip   MitoTIP tRNA scores       -> DATA/mitotip_scores.txt          (mitomap.org)
 
 No API key is needed for any of them.
 
@@ -35,15 +37,32 @@ DGV_URL = "http://dgv.tcag.ca/dgv/docs/DGV.GS.hg38.gff3"
 COLORSDB_RECORD = "14814308"  # CoLoRSdb v1.2.0 on Zenodo (Feb 2025); newer versions are found through the API
 NCBI_URL = "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/gene_condition_source_id"
 OMIM_URL = "https://omim.org/static/omim/data/mim2gene.txt"
+MITOMAP_URLS = {"mitomap_disease.vcf": "https://www.mitomap.org/cgi-bin/disease.cgi?format=vcf",
+                "mitomap_polymorphisms.vcf": "https://www.mitomap.org/cgi-bin/polymorphisms.cgi?format=vcf"}
+MITOTIP_URL = "https://www.mitomap.org/downloads/mitotip_scores.txt"
+# mitomap.org answers 403 to urllib's own request headers but serves the same links to a browser.
+BROWSER_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                                 "Chrome/124.0 Safari/537.36",
+                   "Accept": "text/html,text/plain,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9",
+                   "Referer": "https://www.mitomap.org/MITOMAP/resources"}
+
+
+def fetch_mitomap(url: str, dest: Path) -> None:
+    """fetch with browser headers; on refusal, say where to save the file by hand."""
+    try:
+        fetch(url, dest, headers=BROWSER_HEADERS)
+    except urllib.error.HTTPError as e:
+        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+        raise RuntimeError(f"{e}. Open {url} in a browser and save it as {dest}") from None
 COLORSDB_FILE = re.compile(r"^CoLoRSdb\.GRCh38\.(v[\d.]+)\.pbsv\.jasmine\.vcf\.gz(\.tbi)?$")
 HEADERS = {"User-Agent": "auto-variant-interpreter/0.1 data download (python-urllib)"}
 
 
-def fetch(url: str, dest: Path, shown: str = "") -> None:
+def fetch(url: str, dest: Path, shown: str = "", headers: dict = HEADERS) -> None:
     """Stream url to dest through a .part file, so an interrupted download never looks complete."""
     part = dest.with_name(dest.name + ".part")
     print(f"  {shown or url}\n  -> {dest}")
-    with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=120) as r, open(part, "wb") as out:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as r, open(part, "wb") as out:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while chunk := r.read(1 << 20):
@@ -122,12 +141,39 @@ def omim(force: bool) -> None:
     fetch(OMIM_URL, dest)
 
 
-SOURCES = {"decipher": decipher, "dgv": dgv, "colorsdb": colorsdb, "ncbi": ncbi, "omim": omim}
+def mitomap(force: bool) -> None:
+    for name, url in MITOMAP_URLS.items():
+        dest = DATA / name
+        if dest.exists() and not force:
+            print(f"MITOMAP: {name} already there")
+            continue
+        print(f"MITOMAP ({name})")
+        fetch_mitomap(url, dest)
+        with open(dest, encoding="utf-8", errors="replace") as fh:
+            if not fh.readline().startswith("##fileformat=VCF"):
+                dest.unlink()
+                raise ValueError(f"{url} did not return a VCF (a block page?). Open it in a browser and save it as {dest}")
+
+
+def mitotip(force: bool) -> None:
+    dest = DATA / "mitotip_scores.txt"
+    if dest.exists() and not force:
+        return print(f"MitoTIP: {dest.name} already there")
+    print("MitoTIP tRNA scores")
+    fetch_mitomap(MITOTIP_URL, dest)
+    with open(dest, encoding="utf-8", errors="replace") as fh:
+        if fh.read(200).lstrip().lower().startswith(("<!doctype", "<html")):
+            dest.unlink()
+            raise ValueError(f"{MITOTIP_URL} returned a web page, not the scores. Open it in a browser and save it as {dest}")
+
+
+SOURCES = {"decipher": decipher, "dgv": dgv, "colorsdb": colorsdb, "ncbi": ncbi, "omim": omim, "mitomap": mitomap,
+           "mitotip": mitotip}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("sources", nargs="*", metavar="source", help="decipher, dgv, colorsdb, ncbi and/or omim (default: all)")
+    ap.add_argument("sources", nargs="*", metavar="source", help=", ".join(SOURCES) + " (default: all)")
     ap.add_argument("--force", action="store_true", help="download again even if the file is there")
     args = ap.parse_args()
     unknown = [s for s in args.sources if s not in SOURCES]

@@ -1,5 +1,6 @@
 """An httpx transport that keeps to each service's terms (User-Agent, request rate, cached answers; see
-_polite.py) and retries brief outages of public APIs (Ensembl, NCBI, gnomAD)."""
+_polite.py), retries brief outages of public APIs (Ensembl, NCBI, gnomAD), and skips a host that stopped
+answering for a while (_polite.check_host) instead of waiting for its timeout on every variant."""
 
 import asyncio
 import time
@@ -12,6 +13,11 @@ from request_log import _describe, log_attempt, log_call
 from . import _polite
 
 RETRY_STATUS = {429, 502, 503, 504}
+# The host did not answer at all. A 4xx or 5xx is an answer, and a PoolTimeout is our own connection pool.
+NO_CONNECTION = (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError)
+# Connected but no reply in time: counts for a lookup (GET), not for a POST, which is a large query (a VEP batch)
+# that may just be slow and is asked again in smaller parts.
+NO_REPLY = (httpx.ReadTimeout, httpx.WriteTimeout)
 DELAYS = (1.0, 3.0)  # two retries; the skill's own timeout still bounds the total
 
 
@@ -29,11 +35,18 @@ class RetryTransport(httpx.AsyncBaseTransport):
         if hit:
             log_call(request.method, url, hit[0], ms(), 0, attempts=["cached"])
             return httpx.Response(hit[0], headers=hit[1], content=hit[2], request=request)
+        host = request.url.host
+        try:
+            _polite.check_host(host)
+        except _polite.HostDown as exc:
+            log_call(request.method, url, None, ms(), 0, str(exc), attempts=["skipped"])
+            raise
         for n, delay in enumerate((*DELAYS, None)):
-            wait = _polite.reserve(request.url.host)
+            wait = _polite.reserve(host)
             if wait > 0:
                 _polite.record_wait(wait)
                 await asyncio.sleep(wait)
+            sent = time.monotonic()
             try:
                 response = await self.inner.handle_async_request(request)
             except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
@@ -41,11 +54,21 @@ class RetryTransport(httpx.AsyncBaseTransport):
                 log_attempt(request.method, url, attempts[-1], n + 1)
                 if delay is None:
                     log_call(request.method, url, None, ms(), n, _describe(exc), attempts=attempts)
+                    _polite.mark_down(host, type(exc).__name__, sent)
                     raise
+            except asyncio.CancelledError:
+                box = _polite.timed_out.get()
+                if (box and box[0] and request.method == "GET"  # the skill timed out on this lookup
+                        and time.monotonic() - sent >= _polite.HANG_SECONDS):
+                    _polite.mark_down(host, f"no answer in {time.monotonic() - sent:.0f}s", sent)
+                raise
             except Exception as exc:  # timeouts and the like are not retried
                 log_call(request.method, url, None, ms(), n, _describe(exc), attempts=attempts + [type(exc).__name__])
+                if isinstance(exc, NO_CONNECTION) or (isinstance(exc, NO_REPLY) and request.method == "GET"):
+                    _polite.mark_down(host, type(exc).__name__, sent)
                 raise
             else:
+                _polite.mark_up(host)
                 attempts.append(str(response.status_code))
                 if response.status_code not in RETRY_STATUS or delay is None:
                     log_call(request.method, url, response.status_code, ms(), n, attempts=attempts)
